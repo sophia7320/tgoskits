@@ -110,6 +110,12 @@ fn primary_entry(fdt_addr: usize) -> ! {
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
     });
     super::initialize_timebase();
+    // A CLIC-only hart has no supervisor interrupt CSRs, so every later timer
+    // and trap path must avoid them even before the window is mapped.
+    if crate::fdt::fdt_compatible_reg(&["riscv,clic", "esp,esp32s31-clic"]).is_some() {
+        // SAFETY: the firmware FDT describes this hart's interrupt controller.
+        unsafe { ax_cpu::boot::mark_clic_only() };
+    }
     super::paging::enable_mmu(crate::console::early_mmio())
 }
 
