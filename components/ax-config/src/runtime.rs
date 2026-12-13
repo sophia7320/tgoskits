@@ -17,6 +17,7 @@ const PAGE_SIZE: usize = 4096;
 pub struct RuntimeEnv {
     pub smp: Option<String>,
     pub task_stack_size: Option<String>,
+    pub thread_capacity: Option<String>,
     pub scheduler_tick_ms: Option<String>,
     pub nohz_full: Option<String>,
     pub exclusive_cpu_pool: Option<String>,
@@ -31,6 +32,7 @@ pub struct RuntimeEnv {
 pub struct RuntimeValues {
     pub cpu_capacity: usize,
     pub task_stack_size: usize,
+    pub thread_capacity: Option<usize>,
     pub scheduler_tick_ms: u64,
     pub nohz_full: LogicalCpuList,
     pub exclusive_cpu_pool: LogicalCpuList,
@@ -46,6 +48,7 @@ impl RuntimeEnv {
         Ok(Self {
             smp: capture("SMP")?,
             task_stack_size: capture("AX_TASK_STACK_SIZE")?,
+            thread_capacity: capture("AX_TASK_THREAD_CAPACITY")?,
             scheduler_tick_ms: capture("AX_SCHEDULER_TICK_MS")?,
             nohz_full: capture("AX_NOHZ_FULL")?,
             exclusive_cpu_pool: capture("AX_EXCLUSIVE_CPU_POOL")?,
@@ -95,6 +98,24 @@ pub fn resolve_runtime(
         parse_usize,
     )?;
     validate_stack(task_stack_size)?;
+    let thread_capacity = match env.thread_capacity.as_deref() {
+        None => None,
+        Some(value) => {
+            let capacity = parse_usize(value).map_err(|source| ConfigError::Number {
+                field: "AX_TASK_THREAD_CAPACITY",
+                value: value.into(),
+                source,
+            })?;
+            if capacity == 0 {
+                return Err(ConfigError::invalid(
+                    "AX_TASK_THREAD_CAPACITY",
+                    capacity,
+                    "a nonzero thread capacity",
+                ));
+            }
+            Some(capacity)
+        }
+    };
     let scheduler_tick_ms = choose(
         options.scheduler_tick_ms,
         env.scheduler_tick_ms.as_deref(),
@@ -131,6 +152,7 @@ pub fn resolve_runtime(
     Ok(RuntimeValues {
         cpu_capacity,
         task_stack_size,
+        thread_capacity,
         scheduler_tick_ms,
         nohz_full,
         exclusive_cpu_pool,
@@ -143,6 +165,7 @@ pub fn load_build_env() -> Result<RuntimeValues, ConfigError> {
     for key in [
         "SMP",
         "AX_TASK_STACK_SIZE",
+        "AX_TASK_THREAD_CAPACITY",
         "AX_SCHEDULER_TICK_MS",
         "AX_NOHZ_FULL",
         "AX_EXCLUSIVE_CPU_POOL",
