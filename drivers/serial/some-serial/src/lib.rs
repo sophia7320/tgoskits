@@ -57,6 +57,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod esp32;
 pub mod ns16550;
 pub mod pl011;
 
