@@ -90,6 +90,11 @@ impl PlatOp for Plat {
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            #[cfg(target_arch = "riscv32")]
+            if clic::is_active() && (16..48).contains(&(irq.hwirq.0 as usize)) {
+                clic::set_input_enabled(irq.hwirq.0 as usize, enable);
+                return Ok(());
+            }
             return irq::local_irq_set_enable(riscv_local_irq_raw(irq)?, enable);
         }
         external_backend_for(irq.domain)?;
@@ -112,7 +117,12 @@ impl PlatOp for Plat {
         if clic::is_active() {
             let input = raw & 0x0fff;
             match input {
-                crate::irq_routing::RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE => clic::ack(input),
+                crate::irq_routing::RISCV_S_SOFT_CAUSE | 16 => {
+                    clic::ack(input);
+                    return Some(irq::clic_soft_active());
+                }
+                crate::irq_routing::RISCV_S_TIMER_CAUSE => clic::ack(input),
+                16..48 => return Some(irq::clic_external_irq(input)),
                 other => {
                     clic::ack(other);
                     warn!("CLIC input {other} is not routed");

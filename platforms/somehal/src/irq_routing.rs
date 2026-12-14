@@ -192,7 +192,9 @@ pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
 
 #[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_cpu_local_irq_from_raw(raw: usize) -> Option<IrqId> {
-    let cause = raw & !RISCV_INTERRUPT_BIT;
+    // CLIC mode keeps the interrupt level in bits 23:16 and the input id in
+    // bits 11:0; direct mode leaves the cause in bits 11:0.
+    let cause = raw & 0x0fff;
     let hwirq = HwIrq(u32::try_from(cause).ok()?);
     riscv_cpu_local_hwirq_is_runtime_irq(hwirq).then_some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
 }
@@ -382,6 +384,10 @@ mod tests {
         assert_eq!(
             classify_riscv_trap(RISCV_INTERRUPT_BIT | 3),
             RiscvTrapIrq::UnknownInterrupt { cause: 3 }
+        );
+        assert_eq!(
+            riscv_cpu_local_irq_from_raw(RISCV_INTERRUPT_BIT | (1 << 16) | 1),
+            Some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(1)))
         );
         assert_eq!(
             classify_riscv_trap(RISCV_INTERRUPT_BIT | (7 << 16) | 5),
