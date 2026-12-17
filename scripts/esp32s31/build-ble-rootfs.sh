@@ -20,16 +20,10 @@ clang --target=riscv32-unknown-elf -march=rv32imac -mabi=ilp32 -O2 \
     -o "$WORK/extra/bin/ble-peripheral" "$HERE/ble_peripheral.c"
 chmod 755 "$WORK/extra/bin/ble-peripheral"
 
-cat > "$WORK/extra/init" <<'INIT'
-#!/bin/sh
-export HOME=/root
-export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export PS1='~ # '
-echo STARRY_RV32_BOARD_INIT_PASSED
-/bin/ble-peripheral &
-exec /bin/sh
-INIT
-chmod 755 "$WORK/extra/init"
+# The static ELF is also the rootfs init: the dynamic BusyBox shell does not
+# come up on the current RV32 board kernel, so boot straight into the BLE
+# peripheral to keep the board advertising without a userspace shell.
+install -m 755 "$WORK/extra/bin/ble-peripheral" "$WORK/extra/init"
 
 if [ -n "$OUT" ]; then
     "$HERE/make-ext2-rootfs.sh" "$USERLAND" "$OUT" 0x200000 "$WORK/extra"

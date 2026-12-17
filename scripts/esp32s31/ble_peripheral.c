@@ -1031,7 +1031,7 @@ static int ble_init(int fd) {
     params[3] = 0x00;
     params[4] = 0x00; /* ADV_IND */
     params[5] = 0x00; /* public address */
-    params[12] = 0x07;
+    params[13] = 0x07; /* advertising channel map: 37, 38, 39 */
     if (!hci_send_cmd(fd, 0x2006, params, 15) ||
         !wait_command_complete(fd, 0x2006, reply, &rlen, &status) || status != 0) {
         log_reset();
@@ -1253,6 +1253,9 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
 }
 
 static void app_main(void) {
+    log_reset();
+    log_str("STARRY_RV32_BOARD_INIT_PASSED");
+    log_flush();
     int fd = -1;
     while (fd < 0) {
         fd = (int)sys4(SYS_openat, AT_FDCWD, (long)"/dev/hci0", O_RDWR | O_NONBLOCK, 0);
