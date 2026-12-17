@@ -348,9 +348,10 @@ fn wait_command_complete(
     let start = monotonic_ms();
     loop {
         let event = drain_frames(transport, rx_buf);
-        if !event.is_empty() {
-            if let Some(parsed) = hci::parse_event(&event) {
-                match parsed {
+        if !event.is_empty()
+            && let Some(parsed) = hci::parse_event(&event)
+        {
+            match parsed {
                     HciEvent::CommandComplete {
                         opcode: complete_opcode,
                         status,
@@ -372,8 +373,7 @@ fn wait_command_complete(
                             return_params: Vec::new(),
                         });
                     }
-                    _ => {}
-                }
+                _ => {}
             }
         }
         if monotonic_ms().saturating_sub(start) >= timeout_ms {
@@ -457,7 +457,7 @@ fn run_worker(dev: Arc<HciDevice>) {
     let Some(doorbell) = map_window(DOORBELL_BASE, DOORBELL_SIZE, "doorbell") else {
         return;
     };
-    let mut transport = ShmTransport::new(shm as usize, doorbell as usize);
+    let mut transport = ShmTransport::new(shm, doorbell);
 
     // The firmware publishes MAGIC last during its init; give it a window.
     let mut ready = false;
@@ -476,7 +476,7 @@ fn run_worker(dev: Arc<HciDevice>) {
         return;
     }
 
-    DOORBELL_ADDR.store(doorbell as usize, Ordering::Release);
+    DOORBELL_ADDR.store(doorbell, Ordering::Release);
     let request = IrqRequest::new(|_context| {
         let base = DOORBELL_ADDR.load(Ordering::Acquire);
         if base != 0 {
@@ -508,13 +508,13 @@ fn run_worker(dev: Arc<HciDevice>) {
             match transport.recv_frame(&mut rx_buf) {
                 Ok(Some(len)) => {
                     let frame = &rx_buf[..len];
-                    if let Some(header) = parse_header(frame) {
-                        if let Some(payload) = header.payload(frame) {
-                            if header.if_type == IF_INTERNAL && header.packet_type == PACKET_TYPE_EVENT {
-                                boot_seen = true;
-                                handle_internal(&mut transport, header, payload);
-                            }
-                        }
+                    if let Some(header) = parse_header(frame)
+                        && let Some(payload) = header.payload(frame)
+                        && header.if_type == IF_INTERNAL
+                        && header.packet_type == PACKET_TYPE_EVENT
+                    {
+                        boot_seen = true;
+                        handle_internal(&mut transport, header, payload);
                     }
                 }
                 Ok(None) => break,
@@ -554,10 +554,7 @@ fn run_worker(dev: Arc<HciDevice>) {
     loop {
         let mut woke = IoEvents::empty();
         // Move userspace H4 packets into the shared ring.
-        loop {
-            let Some(packet) = dev.pop_tx() else {
-                break;
-            };
+        while let Some(packet) = dev.pop_tx() {
             let h4 = packet[0];
             shm::encode_hci_frame(
                 h4,
