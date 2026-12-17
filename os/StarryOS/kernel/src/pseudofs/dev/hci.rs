@@ -192,7 +192,9 @@ impl DeviceDriver for HciDevice {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
+        // Each read/write carries one H4 packet.  Without PACKET the generic
+        // stream reader concatenates queued HCI frames into one read.
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::PACKET
     }
 }
 

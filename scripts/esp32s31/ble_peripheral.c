@@ -1863,7 +1863,7 @@ static void app_main(void) {
     log_flush();
 
     att_reset("StarryS31");
-    uint8_t pkt[512];
+    uint8_t pkt[600];
     int read_err_logs = 0;
     for (;;) {
         if (!ble_init(fd)) {
@@ -1880,14 +1880,6 @@ static void app_main(void) {
             int n = read_packet(fd, pkt, sizeof(pkt));
             if (n > 0) {
                 if (pkt[0] == 0x04) {
-                    if (n >= 4 && pkt[1] == 0x3e) {
-                        log_reset();
-                        log_str("BLE_LE_META sub=0x");
-                        log_hex(pkt[3], 2);
-                        log_str(" n=");
-                        log_u32((uint32_t)n);
-                        log_flush();
-                    }
                     handle_event(fd, pkt, n);
                 } else if (pkt[0] == 0x02) {
                     handle_acl(fd, pkt, n);
