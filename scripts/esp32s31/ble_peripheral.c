@@ -1127,6 +1127,35 @@ static void send_advertising_enable(int fd) {
     hci_send_cmd(fd, 0x200a, &enable, 1);
 }
 
+static void send_conn_param_reply(int fd, uint16_t handle, uint16_t interval_min,
+                                  uint16_t interval_max, uint16_t latency,
+                                  uint16_t timeout) {
+    uint8_t params[14];
+    params[0] = (uint8_t)(handle & 0xff);
+    params[1] = (uint8_t)(handle >> 8);
+    params[2] = (uint8_t)(interval_min & 0xff);
+    params[3] = (uint8_t)(interval_min >> 8);
+    params[4] = (uint8_t)(interval_max & 0xff);
+    params[5] = (uint8_t)(interval_max >> 8);
+    params[6] = (uint8_t)(latency & 0xff);
+    params[7] = (uint8_t)(latency >> 8);
+    params[8] = (uint8_t)(timeout & 0xff);
+    params[9] = (uint8_t)(timeout >> 8);
+    params[10] = 0;
+    params[11] = 0;
+    params[12] = 0;
+    params[13] = 0;
+    hci_send_cmd(fd, 0x2020, params, 14);
+}
+
+static void send_conn_param_negative(int fd, uint16_t handle, uint8_t reason) {
+    uint8_t params[3];
+    params[0] = (uint8_t)(handle & 0xff);
+    params[1] = (uint8_t)(handle >> 8);
+    params[2] = reason;
+    hci_send_cmd(fd, 0x2021, params, 3);
+}
+
 /* ---------- Legacy Just Works SMP responder ---------- */
 
 enum smp_state {
@@ -1811,7 +1840,47 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 log_hex(status, 2);
                 log_flush();
             }
-        } else if (sub == 0x07 && plen >= 13) { /* LE Long Term Key Request */
+        } else if (sub == 0x06 && plen >= 11) { /* LE Remote Connection Parameter Request */
+            uint16_t handle = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+            uint16_t interval_min = (uint16_t)(p[3] | ((uint16_t)p[4] << 8));
+            uint16_t interval_max = (uint16_t)(p[5] | ((uint16_t)p[6] << 8));
+            uint16_t latency = (uint16_t)(p[7] | ((uint16_t)p[8] << 8));
+            uint16_t timeout = (uint16_t)(p[9] | ((uint16_t)p[10] << 8));
+            log_reset();
+            log_str("BLE_CONN_PARAM_REQ handle=0x");
+            log_hex(handle, 4);
+            log_str(" min=0x");
+            log_hex(interval_min, 4);
+            log_str(" max=0x");
+            log_hex(interval_max, 4);
+            log_str(" lat=0x");
+            log_hex(latency, 4);
+            log_str(" timeout=0x");
+            log_hex(timeout, 4);
+            log_flush();
+            int valid = handle == g_conn && interval_min >= 6 &&
+                        interval_max >= interval_min && interval_max <= 0x0c80 &&
+                        latency <= 499 && timeout >= 10 && timeout <= 0x0c80 &&
+                        (uint32_t)timeout * 4u >
+                            (uint32_t)(latency + 1u) * (uint32_t)interval_max;
+            if (valid) {
+                send_conn_param_reply(fd, handle, interval_min, interval_max, latency,
+                                      timeout);
+                log_reset();
+                log_str("BLE_CONN_PARAM_REPLY handle=0x");
+                log_hex(handle, 4);
+                log_flush();
+            } else {
+                uint8_t reason = handle == g_conn ? 0x3b : 0x02;
+                send_conn_param_negative(fd, handle, reason);
+                log_reset();
+                log_str("BLE_CONN_PARAM_REJECT handle=0x");
+                log_hex(handle, 4);
+                log_str(" reason=0x");
+                log_hex(reason, 2);
+                log_flush();
+            }
+        } else if (sub == 0x05 && plen >= 13) { /* LE Long Term Key Request */
             uint16_t handle = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
             const uint8_t *rand_value = &p[3];
             uint16_t ediv = (uint16_t)(p[11] | ((uint16_t)p[12] << 8));
