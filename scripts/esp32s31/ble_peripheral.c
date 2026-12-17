@@ -649,6 +649,161 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
     return out_count;
 }
 
+/* ---------- Legacy SMP crypto (Bluetooth little-endian AES) ---------- */
+
+static const uint8_t aes_sbox[256] = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+};
+
+static uint8_t aes_xtime(uint8_t value) {
+    return (uint8_t)((value << 1) ^ ((value & 0x80) ? 0x1b : 0x00));
+}
+
+static void aes_key_expand(const uint8_t key[16], uint8_t round_keys[176]) {
+    ble_memcpy(round_keys, key, 16);
+    uint8_t rcon = 1;
+    for (int i = 16; i < 176; i += 4) {
+        uint8_t t0 = round_keys[i - 4];
+        uint8_t t1 = round_keys[i - 3];
+        uint8_t t2 = round_keys[i - 2];
+        uint8_t t3 = round_keys[i - 1];
+        if ((i % 16) == 0) {
+            uint8_t tmp = t0;
+            t0 = (uint8_t)(aes_sbox[t1] ^ rcon);
+            t1 = aes_sbox[t2];
+            t2 = aes_sbox[t3];
+            t3 = aes_sbox[tmp];
+            rcon = aes_xtime(rcon);
+        }
+        round_keys[i] = (uint8_t)(round_keys[i - 16] ^ t0);
+        round_keys[i + 1] = (uint8_t)(round_keys[i - 15] ^ t1);
+        round_keys[i + 2] = (uint8_t)(round_keys[i - 14] ^ t2);
+        round_keys[i + 3] = (uint8_t)(round_keys[i - 13] ^ t3);
+    }
+}
+
+static void aes_add_round_key(uint8_t state[16], const uint8_t *key) {
+    for (int i = 0; i < 16; i++) {
+        state[i] ^= key[i];
+    }
+}
+
+static void aes_sub_bytes(uint8_t state[16]) {
+    for (int i = 0; i < 16; i++) {
+        state[i] = aes_sbox[state[i]];
+    }
+}
+
+static void aes_shift_rows(uint8_t state[16]) {
+    uint8_t t;
+    t = state[1];
+    state[1] = state[5];
+    state[5] = state[9];
+    state[9] = state[13];
+    state[13] = t;
+
+    t = state[2];
+    state[2] = state[10];
+    state[10] = t;
+    t = state[6];
+    state[6] = state[14];
+    state[14] = t;
+
+    t = state[15];
+    state[15] = state[11];
+    state[11] = state[7];
+    state[7] = state[3];
+    state[3] = t;
+}
+
+static void aes_mix_columns(uint8_t state[16]) {
+    for (int c = 0; c < 4; c++) {
+        uint8_t *col = &state[4 * c];
+        uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+        uint8_t t = (uint8_t)(a0 ^ a1 ^ a2 ^ a3);
+        col[0] = (uint8_t)(a0 ^ t ^ aes_xtime((uint8_t)(a0 ^ a1)));
+        col[1] = (uint8_t)(a1 ^ t ^ aes_xtime((uint8_t)(a1 ^ a2)));
+        col[2] = (uint8_t)(a2 ^ t ^ aes_xtime((uint8_t)(a2 ^ a3)));
+        col[3] = (uint8_t)(a3 ^ t ^ aes_xtime((uint8_t)(a3 ^ a0)));
+    }
+}
+
+static void aes128_encrypt_block(const uint8_t input[16], const uint8_t key[16],
+                                 uint8_t output[16]) {
+    uint8_t round_keys[176];
+    uint8_t state[16];
+    aes_key_expand(key, round_keys);
+    ble_memcpy(state, input, 16);
+    aes_add_round_key(state, round_keys);
+    for (int round = 1; round < 10; round++) {
+        aes_sub_bytes(state);
+        aes_shift_rows(state);
+        aes_mix_columns(state);
+        aes_add_round_key(state, &round_keys[round * 16]);
+    }
+    aes_sub_bytes(state);
+    aes_shift_rows(state);
+    aes_add_round_key(state, &round_keys[160]);
+    ble_memcpy(output, state, 16);
+}
+
+/* Bluetooth security function e(k, plaintext) with LS-byte-first arrays. */
+static void smp_e(const uint8_t key[16], const uint8_t plaintext[16], uint8_t output[16]) {
+    uint8_t key_be[16], input_be[16], output_be[16];
+    for (int i = 0; i < 16; i++) {
+        key_be[i] = key[15 - i];
+        input_be[i] = plaintext[15 - i];
+    }
+    aes128_encrypt_block(input_be, key_be, output_be);
+    for (int i = 0; i < 16; i++) {
+        output[i] = output_be[15 - i];
+    }
+}
+
+static void smp_c1(const uint8_t k[16], const uint8_t r[16], const uint8_t preq[7],
+                   const uint8_t pres[7], uint8_t iat, const uint8_t ia[6],
+                   uint8_t rat, const uint8_t ra[6], uint8_t out[16]) {
+    uint8_t p1[16], p2[16], tmp[16];
+    p1[0] = iat;
+    p1[1] = rat;
+    ble_memcpy(&p1[2], preq, 7);
+    ble_memcpy(&p1[9], pres, 7);
+    ble_memcpy(p2, ra, 6);
+    ble_memcpy(&p2[6], ia, 6);
+    ble_memset(&p2[12], 0, 4);
+    for (int i = 0; i < 16; i++) {
+        tmp[i] = (uint8_t)(r[i] ^ p1[i]);
+    }
+    smp_e(k, tmp, tmp);
+    for (int i = 0; i < 16; i++) {
+        tmp[i] ^= p2[i];
+    }
+    smp_e(k, tmp, out);
+}
+
+static void smp_s1(const uint8_t k[16], const uint8_t r1[16], const uint8_t r2[16],
+                   uint8_t out[16]) {
+    uint8_t tmp[16];
+    ble_memcpy(tmp, r2, 8);
+    ble_memcpy(&tmp[8], r1, 8);
+    smp_e(k, tmp, out);
+}
+
 /* ---------- OS-dependent application (skipped for host unit tests) ---------- */
 #ifndef BLE_HOST_TEST
 
@@ -958,6 +1113,299 @@ static void send_advertising_enable(int fd) {
     hci_send_cmd(fd, 0x200a, &enable, 1);
 }
 
+/* ---------- Legacy Just Works SMP responder ---------- */
+
+enum smp_state {
+    SMP_IDLE = 0,
+    SMP_WAIT_CONFIRM,
+    SMP_WAIT_RANDOM,
+    SMP_WAIT_ENCRYPT,
+};
+
+static uint8_t g_own_addr[6];
+static uint8_t g_peer_addr[6];
+static uint8_t g_peer_addr_type;
+static uint8_t g_smp_state;
+static uint8_t g_smp_preq[7];
+static uint8_t g_smp_pres[7];
+static uint8_t g_smp_rand_local[16];
+static uint8_t g_smp_rand_remote[16];
+static uint8_t g_smp_confirm_remote[16];
+static uint8_t g_smp_stk[16];
+static uint8_t g_smp_tk[16];
+static int g_smp_bond;
+static int g_smp_local_key_dist;
+static int g_smp_remote_key_dist;
+static int g_smp_enc_pairing;
+static int g_smp_has_ltk;
+static uint8_t g_smp_ltk[16];
+static uint8_t g_smp_ltk_rand[8];
+static uint16_t g_smp_ltk_ediv;
+static uint64_t g_prng_state = 0x9e3779b97f4a7c15ULL;
+
+static uint64_t prng_next(void) {
+    uint64_t x = g_prng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_prng_state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+static void fill_random(uint8_t *out, uint32_t len) {
+    uint32_t off = 0;
+    while (off < len) {
+        uint64_t value = prng_next();
+        for (int i = 0; i < 8 && off < len; i++, off++) {
+            out[off] = (uint8_t)(value >> (i * 8));
+        }
+    }
+}
+
+static void prng_seed(void) {
+    uint64_t seed = 0x243f6a8885a308d3ULL;
+    int fd = (int)sys4(SYS_openat, AT_FDCWD, (long)"/dev/urandom", 0, 0);
+    if (fd >= 0) {
+        uint8_t bytes[16];
+        long r = sys3(SYS_read, fd, (long)bytes, 16);
+        sys3(SYS_close, fd, 0, 0);
+        if (r == 16) {
+            for (int i = 0; i < 8; i++) {
+                seed ^= (uint64_t)bytes[i] << (i * 8);
+                seed = (seed << 7) | (seed >> 57);
+                seed ^= (uint64_t)bytes[i + 8];
+            }
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        seed = (seed * 131) ^ g_own_addr[i];
+    }
+    seed ^= (uint64_t)(uintptr_t)&seed;
+    if (seed == 0) {
+        seed = 0x9e3779b97f4a7c15ULL;
+    }
+    g_prng_state = seed;
+}
+
+static void smp_log_event(const char *text, uint32_t value, int digits) {
+    log_reset();
+    log_str(text);
+    if (digits > 0) {
+        log_hex(value, digits);
+    }
+    log_flush();
+}
+
+static void smp_reset_session(void) {
+    g_smp_state = SMP_IDLE;
+    g_smp_bond = 0;
+    g_smp_local_key_dist = 0;
+    g_smp_remote_key_dist = 0;
+    g_smp_enc_pairing = 0;
+    ble_memset(g_smp_preq, 0, sizeof(g_smp_preq));
+    ble_memset(g_smp_pres, 0, sizeof(g_smp_pres));
+    ble_memset(g_smp_rand_local, 0, sizeof(g_smp_rand_local));
+    ble_memset(g_smp_rand_remote, 0, sizeof(g_smp_rand_remote));
+    ble_memset(g_smp_confirm_remote, 0, sizeof(g_smp_confirm_remote));
+    ble_memset(g_smp_stk, 0, sizeof(g_smp_stk));
+}
+
+static void smp_send_pdu(int fd, const uint8_t *pdu, uint16_t len) {
+    queue_l2cap(fd, SMP_CID, pdu, len);
+}
+
+static void smp_send_failed(int fd, uint8_t reason) {
+    uint8_t pdu[2] = {0x05, reason};
+    smp_send_pdu(fd, pdu, 2);
+    smp_log_event("BLE_SMP_FAILED reason=0x", reason, 2);
+}
+
+static void smp_send_ltk_reply(int fd, uint16_t handle, const uint8_t ltk[16]) {
+    uint8_t params[18];
+    params[0] = (uint8_t)(handle & 0xff);
+    params[1] = (uint8_t)(handle >> 8);
+    ble_memcpy(&params[2], ltk, 16);
+    hci_send_cmd(fd, 0x201a, params, 18);
+}
+
+static void smp_send_ltk_negative(int fd, uint16_t handle) {
+    uint8_t params[2];
+    params[0] = (uint8_t)(handle & 0xff);
+    params[1] = (uint8_t)(handle >> 8);
+    hci_send_cmd(fd, 0x201b, params, 2);
+}
+
+static void smp_handle(int fd, const uint8_t *pdu, uint16_t len) {
+    if (len == 0) {
+        return;
+    }
+    uint8_t code = pdu[0];
+    switch (code) {
+    case 0x01: { /* Pairing Request */
+        if (len < 7) {
+            smp_send_failed(fd, 0x0a);
+            return;
+        }
+        ble_memcpy(g_smp_preq, pdu, 7);
+        uint8_t req_io = pdu[1];
+        uint8_t req_oob = pdu[2];
+        uint8_t req_auth = pdu[3];
+        uint8_t req_max = pdu[4];
+        uint8_t req_ikey = pdu[5];
+        uint8_t req_rkey = pdu[6];
+        if (req_max < 7 || req_max > 16) {
+            smp_send_failed(fd, 0x06);
+            return;
+        }
+        int bond = (req_auth & 0x01) != 0;
+        g_smp_bond = bond;
+        g_smp_local_key_dist = 0;
+        g_smp_remote_key_dist = (bond && (req_rkey & 0x01)) ? 0x01 : 0;
+        g_smp_pres[0] = 0x02;
+        g_smp_pres[1] = 0x03; /* NoInputNoOutput */
+        g_smp_pres[2] = 0x00; /* OOB not present */
+        g_smp_pres[3] = bond ? 0x01 : 0x00; /* Just Works, legacy, bonding */
+        g_smp_pres[4] = 0x10; /* 16-byte key */
+        g_smp_pres[5] = (uint8_t)g_smp_local_key_dist;
+        g_smp_pres[6] = (uint8_t)g_smp_remote_key_dist;
+
+        ble_memset(g_smp_tk, 0, sizeof(g_smp_tk));
+        ble_memset(g_smp_confirm_remote, 0, sizeof(g_smp_confirm_remote));
+        fill_random(g_smp_rand_local, 16);
+        g_smp_state = SMP_WAIT_CONFIRM;
+
+        log_reset();
+        log_str("BLE_SMP_PAIRING_REQ io=0x");
+        log_hex(req_io, 2);
+        log_str(" oob=0x");
+        log_hex(req_oob, 2);
+        log_str(" auth=0x");
+        log_hex(req_auth, 2);
+        log_str(" max=0x");
+        log_hex(req_max, 2);
+        log_str(" ikey=0x");
+        log_hex(req_ikey, 2);
+        log_str(" rkey=0x");
+        log_hex(req_rkey, 2);
+        log_flush();
+        log_reset();
+        log_str("BLE_SMP_PAIRING_RSP auth=0x");
+        log_hex(g_smp_pres[3], 2);
+        log_str(" max=0x");
+        log_hex(g_smp_pres[4], 2);
+        log_str(" ikey=0x");
+        log_hex(g_smp_pres[5], 2);
+        log_str(" rkey=0x");
+        log_hex(g_smp_pres[6], 2);
+        log_flush();
+        smp_send_pdu(fd, g_smp_pres, 7);
+        break;
+    }
+    case 0x03: { /* Pairing Confirm */
+        if (len != 17 || g_smp_state != SMP_WAIT_CONFIRM) {
+            smp_send_failed(fd, 0x08);
+            return;
+        }
+        ble_memcpy(g_smp_confirm_remote, &pdu[1], 16);
+        uint8_t confirm_local[16];
+        smp_c1(g_smp_tk, g_smp_rand_local, g_smp_preq, g_smp_pres,
+               (uint8_t)(g_peer_addr_type & 1), g_peer_addr, 0, g_own_addr,
+               confirm_local);
+        uint8_t response[17];
+        response[0] = 0x03;
+        ble_memcpy(&response[1], confirm_local, 16);
+        g_smp_state = SMP_WAIT_RANDOM;
+        smp_log_event("BLE_SMP_CONFIRM_SENT", 0, 0);
+        smp_send_pdu(fd, response, 17);
+        break;
+    }
+    case 0x04: { /* Pairing Random */
+        if (len != 17 || g_smp_state != SMP_WAIT_RANDOM) {
+            smp_send_failed(fd, 0x08);
+            return;
+        }
+        ble_memcpy(g_smp_rand_remote, &pdu[1], 16);
+        uint8_t expected[16];
+        smp_c1(g_smp_tk, g_smp_rand_remote, g_smp_preq, g_smp_pres,
+               (uint8_t)(g_peer_addr_type & 1), g_peer_addr, 0, g_own_addr,
+               expected);
+        if (ble_memcmp(expected, g_smp_confirm_remote, 16) != 0) {
+            smp_send_failed(fd, 0x04);
+            smp_reset_session();
+            return;
+        }
+        smp_s1(g_smp_tk, g_smp_rand_local, g_smp_rand_remote, g_smp_stk);
+        uint8_t response[17];
+        response[0] = 0x04;
+        ble_memcpy(&response[1], g_smp_rand_local, 16);
+        g_smp_state = SMP_WAIT_ENCRYPT;
+        g_smp_enc_pairing = 1;
+        smp_log_event("BLE_SMP_RANDOM_SENT", 0, 0);
+        smp_send_pdu(fd, response, 17);
+        break;
+    }
+    case 0x05: { /* Pairing Failed */
+        uint8_t reason = len >= 2 ? pdu[1] : 0;
+        smp_log_event("BLE_SMP_PAIRING_FAILED reason=0x", reason, 2);
+        smp_reset_session();
+        break;
+    }
+    case 0x0b: { /* Security Request (central-initiated security request) */
+        uint8_t auth = len >= 2 ? pdu[1] : 0;
+        smp_log_event("BLE_SMP_SECURITY_REQ auth=0x", auth, 2);
+        break;
+    }
+    case 0x06:
+    case 0x07:
+    case 0x08:
+    case 0x09:
+    case 0x0a: {
+        /* Key distribution PDUs from the peer: accept silently. */
+        smp_log_event("BLE_SMP_PEER_KEY op=0x", code, 2);
+        break;
+    }
+    default:
+        smp_log_event("BLE_SMP_UNSUPPORTED op=0x", code, 2);
+        if (g_smp_state != SMP_IDLE) {
+            smp_send_failed(fd, 0x07);
+            smp_reset_session();
+        }
+        break;
+    }
+}
+
+static void smp_distribute_bond_keys(int fd) {
+    if (!g_smp_bond || !(g_smp_remote_key_dist & 0x01)) {
+        return;
+    }
+    fill_random(g_smp_ltk, 16);
+    fill_random(g_smp_ltk_rand, 8);
+    uint8_t ediv_bytes[2];
+    fill_random(ediv_bytes, 2);
+    g_smp_ltk_ediv = (uint16_t)(ediv_bytes[0] | ((uint16_t)ediv_bytes[1] << 8));
+    g_smp_has_ltk = 1;
+
+    uint8_t encrypt_info[17];
+    encrypt_info[0] = 0x06;
+    ble_memcpy(&encrypt_info[1], g_smp_ltk, 16);
+    uint8_t master_ident[11];
+    master_ident[0] = 0x07;
+    master_ident[1] = (uint8_t)(g_smp_ltk_ediv & 0xff);
+    master_ident[2] = (uint8_t)(g_smp_ltk_ediv >> 8);
+    ble_memcpy(&master_ident[3], g_smp_ltk_rand, 8);
+    smp_send_pdu(fd, encrypt_info, 17);
+    smp_send_pdu(fd, master_ident, 11);
+
+    log_reset();
+    log_str("BLE_SMP_KEYS_SENT ediv=0x");
+    log_hex(g_smp_ltk_ediv, 4);
+    log_str(" rand=");
+    for (int i = 0; i < 8; i++) {
+        log_hex(g_smp_ltk_rand[i], 2);
+    }
+    log_flush();
+}
+
 static int ble_init(int fd) {
     uint8_t params[32];
     uint8_t reply[256];
@@ -968,6 +1416,18 @@ static int ble_init(int fd) {
         !wait_command_complete(fd, 0x0c03, reply, &rlen, &status) || status != 0) {
         log_reset();
         log_str("BLE_INIT_RESET_FAILED status=");
+        log_hex(status, 2);
+        log_flush();
+        return 0;
+    }
+
+    /* Standard event mask: Disconnection Complete (bit 4), Encryption Change
+     * (bit 7), Encryption Key Refresh Complete (bit 23). */
+    uint8_t std_mask[8] = {0x90, 0x00, 0x80, 0, 0, 0, 0, 0};
+    if (!hci_send_cmd(fd, 0x0c01, std_mask, 8) ||
+        !wait_command_complete(fd, 0x0c01, reply, &rlen, &status) || status != 0) {
+        log_reset();
+        log_str("BLE_INIT_STD_EVENT_MASK_FAILED status=");
         log_hex(status, 2);
         log_flush();
         return 0;
@@ -985,6 +1445,7 @@ static int ble_init(int fd) {
 
     if (hci_send_cmd(fd, 0x1009, 0, 0) &&
         wait_command_complete(fd, 0x1009, reply, &rlen, &status) && status == 0 && rlen >= 6) {
+        ble_memcpy(g_own_addr, reply, 6);
         log_reset();
         log_str("BLE_HCI_BD_ADDR=");
         for (int i = 5; i >= 0; i--) {
@@ -995,6 +1456,7 @@ static int ble_init(int fd) {
         }
         log_flush();
     }
+    prng_seed();
 
     /* LE Set Event Mask: connection complete, connection update, remote
      * features, LTK request, enhanced connection complete. */
@@ -1110,14 +1572,7 @@ static void handle_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t len)
             queue_l2cap(fd, ATT_CID, replies[i], reply_lens[i]);
         }
     } else if (cid == SMP_CID) {
-        if (len >= 1 && (pdu[0] == 0x01 || pdu[0] == 0x0b)) {
-            uint8_t failed[2] = {0x05, 0x05};
-            log_reset();
-            log_str("BLE_SMP_REJECTED op=0x");
-            log_hex(pdu[0], 2);
-            log_flush();
-            queue_l2cap(fd, SMP_CID, failed, 2);
-        }
+        smp_handle(fd, pdu, len);
     }
 }
 
@@ -1174,6 +1629,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
         uint8_t reason = p[3];
         if (status == 0 && handle == g_conn) {
             g_conn = 0xffff;
+            smp_reset_session();
             pending_head = 0;
             pending_count = 0;
             log_reset();
@@ -1183,6 +1639,40 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
             log_hex(reason, 2);
             log_flush();
             send_advertising_enable(fd);
+        }
+    } else if (code == 0x08 && plen >= 4) { /* Encryption Change */
+        uint8_t status = p[0];
+        uint16_t handle = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+        uint8_t encryption_enabled = p[3];
+        if (handle == g_conn) {
+            if (status != 0) {
+                log_reset();
+                log_str("BLE_ENCRYPT_FAILED status=0x");
+                log_hex(status, 2);
+                log_flush();
+                smp_reset_session();
+            } else if (encryption_enabled != 0) {
+                log_reset();
+                log_str("BLE_ENCRYPTED handle=0x");
+                log_hex(handle, 4);
+                log_str(" mode=0x");
+                log_hex(encryption_enabled, 2);
+                log_flush();
+                if (g_smp_state == SMP_WAIT_ENCRYPT && g_smp_enc_pairing) {
+                    smp_distribute_bond_keys(fd);
+                    log_reset();
+                    log_str("BLE_PAIRED bonded=");
+                    log_u32((uint32_t)g_smp_bond);
+                    log_str(" key_dist=0x");
+                    log_hex((uint32_t)g_smp_remote_key_dist, 2);
+                    log_flush();
+                    g_smp_state = SMP_IDLE;
+                    g_smp_enc_pairing = 0;
+                    g_smp_stk[0] = 0;
+                }
+            } else {
+                smp_log_event("BLE_ENCRYPT_DISABLED", 0, 0);
+            }
         }
     } else if (code == 0x0e && plen >= 4) { /* Command Complete */
         uint16_t opcode = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
@@ -1229,6 +1719,9 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
             if (status == 0 && plen >= 12) {
                 uint16_t handle = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
                 g_conn = handle;
+                g_peer_addr_type = p[5];
+                ble_memcpy(g_peer_addr, &p[6], 6);
+                smp_reset_session();
                 pending_head = 0;
                 pending_count = 0;
                 log_reset();
@@ -1241,6 +1734,8 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                         log_char(':');
                     }
                 }
+                log_str(" peer_type=0x");
+                log_hex(g_peer_addr_type, 2);
                 log_flush();
             } else if (status != 0) {
                 log_reset();
@@ -1248,6 +1743,38 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 log_hex(status, 2);
                 log_flush();
             }
+        } else if (sub == 0x07 && plen >= 13) { /* LE Long Term Key Request */
+            uint16_t handle = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
+            const uint8_t *rand_value = &p[3];
+            uint16_t ediv = (uint16_t)(p[11] | ((uint16_t)p[12] << 8));
+            int rand_zero = 1;
+            for (int i = 0; i < 8; i++) {
+                if (rand_value[i] != 0) {
+                    rand_zero = 0;
+                }
+            }
+            const char *source = "none";
+            if (handle == g_conn && rand_zero && ediv == 0 &&
+                g_smp_state == SMP_WAIT_ENCRYPT) {
+                smp_send_ltk_reply(fd, handle, g_smp_stk);
+                source = "stk";
+            } else if (handle == g_conn && g_smp_has_ltk && ediv == g_smp_ltk_ediv &&
+                       ble_memcmp(rand_value, g_smp_ltk_rand, 8) == 0) {
+                smp_send_ltk_reply(fd, handle, g_smp_ltk);
+                source = "bond";
+            } else {
+                smp_send_ltk_negative(fd, handle);
+            }
+            log_reset();
+            log_str("BLE_SMP_LTK_REPLY source=");
+            log_str(source);
+            log_str(" ediv=0x");
+            log_hex(ediv, 4);
+            log_str(" rand=");
+            for (int i = 0; i < 8; i++) {
+                log_hex(rand_value[i], 2);
+            }
+            log_flush();
         }
     }
 }
