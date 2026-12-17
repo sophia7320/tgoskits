@@ -103,7 +103,15 @@ impl PlatOp for Plat {
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
-            return Err(IrqError::Unsupported);
+            // CLIC external inputs are per-hart CPU-local lines.  The net
+            // runtime registers its pinned IRQ with the sole logical CPU id 0;
+            // routing is already fixed by the interrupt matrix for this hart.
+            return match affinity {
+                crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed { cpu_id: 0 } => {
+                    Ok(())
+                }
+                _ => Err(IrqError::Unsupported),
+            };
         }
         match external_backend_for(irq.domain)? {
             irq::ExternalIrqBackend::Plic(_) => plic::irq_set_affinity(irq, affinity),

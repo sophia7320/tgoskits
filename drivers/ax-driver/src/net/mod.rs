@@ -2,6 +2,8 @@ mod binding;
 
 #[cfg(feature = "aic8800-wifi")]
 pub mod aic8800;
+#[cfg(feature = "esp32s31-hosted")]
+mod esp32s31_hosted;
 #[cfg(feature = "fxmac")]
 pub mod fxmac;
 #[cfg(feature = "intel-net")]

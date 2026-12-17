@@ -48,6 +48,8 @@ mod binding_resolver;
 #[cfg(any(feature = "cv181x-sdhci", feature = "aic8800-wifi"))]
 mod cv181x;
 pub mod error;
+#[cfg(feature = "esp32s31-hosted")]
+pub mod esp_hosted;
 mod irq_binding;
 pub mod mmio;
 #[cfg(any(
