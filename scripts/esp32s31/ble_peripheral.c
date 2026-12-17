@@ -1035,6 +1035,8 @@ static int wait_command_complete(int fd, uint16_t opcode, uint8_t *params_out,
 static uint16_t g_conn = 0xffff;
 static uint16_t g_acl_mtu = 27;
 static uint16_t g_acl_credits = 4;
+static uint8_t l2cap_buf[512];
+static uint16_t l2cap_len;
 
 #define PENDING_ACL_MAX 16
 #define PENDING_ACL_SIZE 300
@@ -1061,6 +1063,10 @@ static void flush_acl(int fd) {
     while (pending_count > 0 && g_acl_credits > 0 && g_conn != 0xffff) {
         int slot = pending_head;
         if (!write_all(fd, pending_acl[slot], pending_acl_len[slot])) {
+            log_reset();
+            log_str("BLE_ACL_WRITE_FAIL len=");
+            log_u32(pending_acl_len[slot]);
+            log_flush();
             return;
         }
         pending_head = (pending_head + 1) % PENDING_ACL_MAX;
@@ -1093,7 +1099,7 @@ static void queue_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t pdu_l
             chunk = chunk_size;
         }
         uint8_t packet[300];
-        uint16_t pb = first ? 0x02 : 0x01;
+        uint16_t pb = first ? 0x00 : 0x01;
         uint16_t header = (uint16_t)((g_conn & 0x0fff) | (pb << 12));
         packet[0] = 0x02;
         packet[1] = (uint8_t)(header & 0xff);
@@ -1105,6 +1111,14 @@ static void queue_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t pdu_l
         off = (uint16_t)(off + chunk);
         first = 0;
     }
+    log_reset();
+    log_str("BLE_ACL_TX cid=0x");
+    log_hex(cid, 4);
+    log_str(" len=");
+    log_u32(frame_len);
+    log_str(" credits=");
+    log_u32(g_acl_credits);
+    log_flush();
     flush_acl(fd);
 }
 
@@ -1551,11 +1565,29 @@ static int ble_init(int fd) {
 }
 
 static void handle_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t len) {
+    log_reset();
+    log_str("BLE_L2CAP_RX cid=0x");
+    log_hex(cid, 4);
+    log_str(" len=");
+    log_u32(len);
+    if (len > 0) {
+        log_str(" op=0x");
+        log_hex(pdu[0], 2);
+    }
+    log_flush();
     if (cid == ATT_CID) {
         uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
         uint16_t reply_lens[ATT_MAX_REPLIES];
         struct att_event ev;
         int n = att_handle(pdu, len, replies, reply_lens, ATT_MAX_REPLIES, &ev);
+        log_reset();
+        log_str("BLE_ATT_RSP count=");
+        log_u32((uint32_t)n);
+        if (n > 0) {
+            log_str(" len=");
+            log_u32(reply_lens[0]);
+        }
+        log_flush();
         if (ev.notify_changed) {
             log_reset();
             log_str("BLE_NOTIFY enabled=");
@@ -1579,22 +1611,50 @@ static void handle_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t len)
         }
     } else if (cid == SMP_CID) {
         smp_handle(fd, pdu, len);
+    } else if (cid == 0x0005 && len >= 4 && (pdu[0] & 1) == 0) {
+        uint8_t rej[6] = {0x01, pdu[1], 0x02, 0x00, 0x00, 0x00};
+        queue_l2cap(fd, 0x0005, rej, 6);
     }
 }
 
 static void handle_acl(int fd, const uint8_t *pkt, int n) {
-    static uint8_t l2cap_buf[512];
-    static uint16_t l2cap_len;
     if (n < 5) {
+        log_reset();
+        log_str("BLE_ACL_SHORT n=");
+        log_u32((uint32_t)n);
+        log_flush();
         return;
     }
     uint16_t header = (uint16_t)(pkt[1] | ((uint16_t)pkt[2] << 8));
     uint16_t handle = (uint16_t)(header & 0x0fff);
     uint8_t pb = (uint8_t)((header >> 12) & 3);
     uint16_t data_len = (uint16_t)(pkt[3] | ((uint16_t)pkt[4] << 8));
-    if (n < 5 + data_len || handle != g_conn) {
+    if (n < 5 + data_len) {
+        log_reset();
+        log_str("BLE_ACL_TRUNC n=");
+        log_u32((uint32_t)n);
+        log_str(" dl=");
+        log_u32(data_len);
+        log_flush();
         return;
     }
+    if (handle != g_conn) {
+        log_reset();
+        log_str("BLE_ACL_HANDLE_MISMATCH rx=0x");
+        log_hex(handle, 4);
+        log_str(" conn=0x");
+        log_hex(g_conn, 4);
+        log_flush();
+        return;
+    }
+    log_reset();
+    log_str("BLE_ACL_RX handle=0x");
+    log_hex(handle, 4);
+    log_str(" pb=0x");
+    log_hex(pb, 1);
+    log_str(" dl=");
+    log_u32(data_len);
+    log_flush();
     if (pb == 0 || pb == 2) {
         l2cap_len = 0;
     }
@@ -1635,6 +1695,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
         uint8_t reason = p[3];
         if (status == 0 && handle == g_conn) {
             g_conn = 0xffff;
+            l2cap_len = 0;
             smp_reset_session();
             pending_head = 0;
             pending_count = 0;
@@ -1727,6 +1788,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 g_conn = handle;
                 g_peer_addr_type = p[5];
                 ble_memcpy(g_peer_addr, &p[6], 6);
+                l2cap_len = 0;
                 smp_reset_session();
                 pending_head = 0;
                 pending_count = 0;
@@ -1802,6 +1864,7 @@ static void app_main(void) {
 
     att_reset("StarryS31");
     uint8_t pkt[512];
+    int read_err_logs = 0;
     for (;;) {
         if (!ble_init(fd)) {
             sleep_ms(1000);
@@ -1817,11 +1880,33 @@ static void app_main(void) {
             int n = read_packet(fd, pkt, sizeof(pkt));
             if (n > 0) {
                 if (pkt[0] == 0x04) {
+                    if (n >= 4 && pkt[1] == 0x3e) {
+                        log_reset();
+                        log_str("BLE_LE_META sub=0x");
+                        log_hex(pkt[3], 2);
+                        log_str(" n=");
+                        log_u32((uint32_t)n);
+                        log_flush();
+                    }
                     handle_event(fd, pkt, n);
                 } else if (pkt[0] == 0x02) {
                     handle_acl(fd, pkt, n);
+                } else {
+                    log_reset();
+                    log_str("BLE_HCI_UNKNOWN type=0x");
+                    log_hex(pkt[0], 2);
+                    log_str(" n=");
+                    log_u32((uint32_t)n);
+                    log_flush();
                 }
             } else if (n != -4 && n != -11) {
+                if (read_err_logs < 8) {
+                    log_reset();
+                    log_str("BLE_HCI_READ_ERR rc=");
+                    log_u32((uint32_t)(-n));
+                    log_flush();
+                    read_err_logs++;
+                }
                 sleep_ms(1);
             } else {
                 sleep_ms(1);
