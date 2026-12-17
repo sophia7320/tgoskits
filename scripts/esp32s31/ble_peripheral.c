@@ -4,13 +4,14 @@
  * Pure HCI/ATT protocol code is compiled without OS dependencies for the host
  * test (ble_peripheral_host_test.c).  The freestanding RV32 build uses raw
  * Linux syscalls to open /dev/hci0, configure connectable advertising, and
- * serve a small GATT database with a custom read/write/notify characteristic.
+ * serve a small GATT database with a custom read/write/notify characteristic
+ * plus a minimal HOGP keyboard service.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
-#define ATTR_COUNT 18
+#define ATTR_COUNT 40
 #define ATTR_VALUE_MAX 128
 #define ATT_MAX_PDU 128
 #define ATT_MAX_REPLIES 4
@@ -19,25 +20,60 @@
 #define SERVICE_GENERIC_ATTRIBUTE 0x1801
 #define SERVICE_DEVICE_INFORMATION 0x180a
 #define SERVICE_CUSTOM 0xa000
+#define SERVICE_HID 0x1812
 
 #define UUID_PRIMARY_SERVICE 0x2800
 #define UUID_CHARACTERISTIC 0x2803
 #define UUID_CCCD 0x2902
+#define UUID_REPORT_REFERENCE 0x2908
 #define UUID_DEVICE_NAME 0x2a00
 #define UUID_APPEARANCE 0x2a01
 #define UUID_SERVICE_CHANGED 0x2a05
 #define UUID_MANUFACTURER_NAME 0x2a29
 #define UUID_MODEL_NUMBER 0x2a24
 #define UUID_CUSTOM_CHAR 0xa001
+#define UUID_HID_INFORMATION 0x2a4a
+#define UUID_REPORT_MAP 0x2a4b
+#define UUID_HID_CONTROL_POINT 0x2a4c
+#define UUID_HID_REPORT 0x2a4d
+#define UUID_PROTOCOL_MODE 0x2a4e
+#define UUID_BOOT_KEYBOARD_INPUT_REPORT 0x2a22
+#define UUID_BOOT_KEYBOARD_OUTPUT_REPORT 0x2a32
+
+#define APPEARANCE_HID_KEYBOARD 0x03c1
 
 #define HANDLE_DEVICE_NAME_VALUE 0x0003
+#define HANDLE_APPEARANCE_VALUE 0x0005
 #define HANDLE_CUSTOM_VALUE 0x0011
 #define HANDLE_CUSTOM_CCCD 0x0012
+#define HANDLE_HID_SERVICE 0x0013
+#define HANDLE_HID_INFORMATION_VALUE 0x0015
+#define HANDLE_REPORT_MAP_VALUE 0x0017
+#define HANDLE_HID_CONTROL_POINT_VALUE 0x0019
+#define HANDLE_PROTOCOL_MODE_VALUE 0x001b
+#define HANDLE_HID_INPUT_REPORT_VALUE 0x001d
+#define HANDLE_HID_INPUT_REPORT_CCCD 0x001f
+#define HANDLE_HID_OUTPUT_REPORT_VALUE 0x0021
+#define HANDLE_HID_BOOT_INPUT_VALUE 0x0024
+#define HANDLE_HID_BOOT_INPUT_CCCD 0x0025
+#define HANDLE_HID_BOOT_OUTPUT_VALUE 0x0027
+
+#define HID_REPORT_ID_KEYBOARD 0x00
+#define HID_REPORT_TYPE_INPUT 0x01
+#define HID_REPORT_TYPE_OUTPUT 0x02
 
 #define ATT_CID 0x0004
 #define SMP_CID 0x0006
 #define DEFAULT_MTU 23
 #define SERVER_MTU 128
+
+enum cccd_kind {
+    CCCD_NONE = 0,
+    CCCD_SERVICE_CHANGED = 1,
+    CCCD_CUSTOM = 2,
+    CCCD_HID_INPUT = 3,
+    CCCD_HID_BOOT_INPUT = 4,
+};
 
 struct attr {
     uint16_t handle;
@@ -55,13 +91,17 @@ struct att_event {
     uint16_t write_len;
     uint8_t write_data[ATTR_VALUE_MAX];
     int notify_changed;
+    uint16_t notify_handle;
     int notify_enabled;
+    int hid_input_notify_changed;
 };
 
 static struct attr attrs[ATTR_COUNT];
 static int attr_count;
 static uint16_t att_mtu;
 static int custom_notify_enabled;
+static int hid_input_notify_enabled;
+static int hid_boot_input_notify_enabled;
 static int prepare_active;
 static uint16_t prepare_handle;
 static uint16_t prepare_len;
@@ -138,10 +178,35 @@ static void add_service(uint16_t handle, uint16_t uuid) {
     add_attr(handle, UUID_PRIMARY_SERVICE, value, 2, 0, 0, 0);
 }
 
+/* Standard boot keyboard report descriptor without Report IDs. */
+static const uint8_t hid_report_map[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02,
+    0x95, 0x01, 0x75, 0x03, 0x91, 0x01,
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07,
+    0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    0xc0,
+};
+
+static void add_report_reference(uint16_t handle, uint8_t report_id, uint8_t report_type) {
+    uint8_t value[2] = {report_id, report_type};
+    add_attr(handle, UUID_REPORT_REFERENCE, value, 2, 0, 0, CCCD_NONE);
+}
+
+static void add_cccd(uint16_t handle, uint8_t kind) {
+    uint8_t value[2] = {0, 0};
+    add_attr(handle, UUID_CCCD, value, 2, 1, 0, kind);
+}
+
 static void att_reset(const char *device_name) {
     attr_count = 0;
     att_mtu = DEFAULT_MTU;
     custom_notify_enabled = 0;
+    hid_input_notify_enabled = 0;
+    hid_boot_input_notify_enabled = 0;
     prepare_active = 0;
     prepare_len = 0;
 
@@ -150,10 +215,11 @@ static void att_reset(const char *device_name) {
     add_char_decl(0x0002, 0x02, HANDLE_DEVICE_NAME_VALUE, UUID_DEVICE_NAME);
     add_attr(HANDLE_DEVICE_NAME_VALUE, UUID_DEVICE_NAME,
              (const uint8_t *)device_name, (uint16_t)ble_strlen(device_name), 0, 0, 0);
-    add_char_decl(0x0004, 0x02, 0x0005, UUID_APPEARANCE);
+    add_char_decl(0x0004, 0x02, HANDLE_APPEARANCE_VALUE, UUID_APPEARANCE);
     {
-        uint8_t appearance[2] = {0, 0};
-        add_attr(0x0005, UUID_APPEARANCE, appearance, 2, 0, 0, 0);
+        uint8_t appearance[2] = {(uint8_t)(APPEARANCE_HID_KEYBOARD & 0xff),
+                                 (uint8_t)(APPEARANCE_HID_KEYBOARD >> 8)};
+        add_attr(HANDLE_APPEARANCE_VALUE, UUID_APPEARANCE, appearance, 2, 0, 0, 0);
     }
 
     /* Generic Attribute (0x1801). */
@@ -163,10 +229,7 @@ static void att_reset(const char *device_name) {
         uint8_t changed[4] = {0, 0, 0, 0};
         add_attr(0x0008, UUID_SERVICE_CHANGED, changed, 4, 0, 0, 0);
     }
-    {
-        uint8_t cccd[2] = {0, 0};
-        add_attr(0x0009, UUID_CCCD, cccd, 2, 1, 0, 1);
-    }
+    add_cccd(0x0009, CCCD_SERVICE_CHANGED);
 
     /* Device Information (0x180A). */
     add_service(0x000a, SERVICE_DEVICE_INFORMATION);
@@ -180,9 +243,57 @@ static void att_reset(const char *device_name) {
     add_char_decl(0x0010, 0x1a, HANDLE_CUSTOM_VALUE, UUID_CUSTOM_CHAR);
     add_attr(HANDLE_CUSTOM_VALUE, UUID_CUSTOM_CHAR,
              (const uint8_t *)"StarryS31 BLE", 14, 1, 1, 0);
+    add_cccd(HANDLE_CUSTOM_CCCD, CCCD_CUSTOM);
+
+    /* HID over GATT keyboard service (0x1812). */
+    add_service(HANDLE_HID_SERVICE, SERVICE_HID);
+    add_char_decl(0x0014, 0x02, HANDLE_HID_INFORMATION_VALUE, UUID_HID_INFORMATION);
     {
-        uint8_t cccd[2] = {0, 0};
-        add_attr(HANDLE_CUSTOM_CCCD, UUID_CCCD, cccd, 2, 1, 0, 1);
+        uint8_t info[4] = {0x11, 0x01, 0x00, 0x02}; /* bcdHID 1.11, US, NormallyConnectable */
+        add_attr(HANDLE_HID_INFORMATION_VALUE, UUID_HID_INFORMATION, info, 4, 0, 0, 0);
+    }
+    add_char_decl(0x0016, 0x02, HANDLE_REPORT_MAP_VALUE, UUID_REPORT_MAP);
+    add_attr(HANDLE_REPORT_MAP_VALUE, UUID_REPORT_MAP, hid_report_map,
+             (uint16_t)sizeof(hid_report_map), 0, 0, 0);
+    add_char_decl(0x0018, 0x04, HANDLE_HID_CONTROL_POINT_VALUE, UUID_HID_CONTROL_POINT);
+    {
+        uint8_t control_point = 0;
+        add_attr(HANDLE_HID_CONTROL_POINT_VALUE, UUID_HID_CONTROL_POINT,
+                 &control_point, 1, 1, 0, 0);
+    }
+    add_char_decl(0x001a, 0x06, HANDLE_PROTOCOL_MODE_VALUE, UUID_PROTOCOL_MODE);
+    {
+        uint8_t protocol_mode = 0x01; /* Report Protocol */
+        add_attr(HANDLE_PROTOCOL_MODE_VALUE, UUID_PROTOCOL_MODE, &protocol_mode, 1, 1, 0, 0);
+    }
+    add_char_decl(0x001c, 0x12, HANDLE_HID_INPUT_REPORT_VALUE, UUID_HID_REPORT);
+    {
+        uint8_t input_report[8] = {0};
+        add_attr(HANDLE_HID_INPUT_REPORT_VALUE, UUID_HID_REPORT, input_report, 8, 0, 0, 0);
+    }
+    add_report_reference(0x001e, HID_REPORT_ID_KEYBOARD, HID_REPORT_TYPE_INPUT);
+    add_cccd(HANDLE_HID_INPUT_REPORT_CCCD, CCCD_HID_INPUT);
+    add_char_decl(0x0020, 0x0e, HANDLE_HID_OUTPUT_REPORT_VALUE, UUID_HID_REPORT);
+    {
+        uint8_t output_report = 0;
+        add_attr(HANDLE_HID_OUTPUT_REPORT_VALUE, UUID_HID_REPORT,
+                 &output_report, 1, 1, 0, 0);
+    }
+    add_report_reference(0x0022, HID_REPORT_ID_KEYBOARD, HID_REPORT_TYPE_OUTPUT);
+    add_char_decl(0x0023, 0x12, HANDLE_HID_BOOT_INPUT_VALUE,
+                  UUID_BOOT_KEYBOARD_INPUT_REPORT);
+    {
+        uint8_t boot_input[8] = {0};
+        add_attr(HANDLE_HID_BOOT_INPUT_VALUE, UUID_BOOT_KEYBOARD_INPUT_REPORT,
+                 boot_input, 8, 0, 0, 0);
+    }
+    add_cccd(HANDLE_HID_BOOT_INPUT_CCCD, CCCD_HID_BOOT_INPUT);
+    add_char_decl(0x0026, 0x0e, HANDLE_HID_BOOT_OUTPUT_VALUE,
+                  UUID_BOOT_KEYBOARD_OUTPUT_REPORT);
+    {
+        uint8_t boot_output = 0;
+        add_attr(HANDLE_HID_BOOT_OUTPUT_VALUE, UUID_BOOT_KEYBOARD_OUTPUT_REPORT,
+                 &boot_output, 1, 1, 0, 0);
     }
 }
 
@@ -247,28 +358,42 @@ static void att_apply_value(uint16_t handle, const uint8_t *data, uint16_t len,
     uint16_t copy_len = len > ATTR_VALUE_MAX ? ATTR_VALUE_MAX : len;
     ble_memcpy(a->value, data, copy_len);
     a->value_len = copy_len;
-    if (a->cccd) {
+    att_record_write(ev, handle, data, copy_len);
+    if (a->cccd != CCCD_NONE) {
         int enabled = copy_len >= 2 && (data[0] & 1) != 0;
-        if (handle == HANDLE_CUSTOM_CCCD) {
+        switch (a->cccd) {
+        case CCCD_CUSTOM:
             custom_notify_enabled = enabled;
+            break;
+        case CCCD_HID_INPUT:
+            hid_input_notify_enabled = enabled;
+            break;
+        case CCCD_HID_BOOT_INPUT:
+            hid_boot_input_notify_enabled = enabled;
+            break;
+        default:
+            break;
+        }
+        if (a->cccd == CCCD_CUSTOM || a->cccd == CCCD_HID_INPUT ||
+            a->cccd == CCCD_HID_BOOT_INPUT) {
             if (ev) {
                 ev->notify_changed = 1;
+                ev->notify_handle = handle;
                 ev->notify_enabled = enabled;
+                ev->hid_input_notify_changed =
+                    a->cccd == CCCD_HID_INPUT || a->cccd == CCCD_HID_BOOT_INPUT;
             }
         }
     }
-    if (a->custom) {
-        att_record_write(ev, handle, data, copy_len);
-        if (custom_notify_enabled) {
-            uint16_t max = att_mtu > 3 ? (uint16_t)(att_mtu - 3) : 0;
-            uint16_t take = copy_len < max ? copy_len : max;
-            uint8_t note[ATT_MAX_PDU];
-            note[0] = 0x1b;
-            note[1] = (uint8_t)(handle & 0xff);
-            note[2] = (uint8_t)(handle >> 8);
-            ble_memcpy(&note[3], data, take);
-            att_emit(replies, reply_lens, out_count, max_replies, note, (uint16_t)(3 + take));
-        }
+    if (a->custom && custom_notify_enabled) {
+        uint16_t max = att_mtu > 3 ? (uint16_t)(att_mtu - 3) : 0;
+        uint16_t take = copy_len < max ? copy_len : max;
+        uint8_t note[ATT_MAX_PDU];
+        note[0] = 0x1b;
+        note[1] = (uint8_t)(handle & 0xff);
+        note[2] = (uint8_t)(handle >> 8);
+        ble_memcpy(&note[3], data, take);
+        att_emit(replies, reply_lens, out_count, max_replies, note, (uint16_t)(3 + take));
     }
 }
 
@@ -804,6 +929,140 @@ static void smp_s1(const uint8_t k[16], const uint8_t r1[16], const uint8_t r2[1
     smp_e(k, tmp, out);
 }
 
+/* Legacy Just Works bonding keys.  This prototype derives deterministic keys
+ * from the public device address so a bond survives a board reboot without
+ * writable key storage; the keys are therefore predictable and suitable only
+ * for bring-up.  Production firmware needs protected persistent storage. */
+struct smp_bond_keys {
+    uint8_t ltk[16];
+    uint8_t rand[8];
+    uint16_t ediv;
+    uint8_t irk[16];
+};
+
+struct smp_key_pdu {
+    uint8_t len;
+    uint8_t data[17];
+};
+
+static uint64_t smp_fixed_next(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+static void smp_fixed_fill(uint8_t *out, uint32_t len, uint64_t *state) {
+    uint32_t off = 0;
+    while (off < len) {
+        uint64_t value = smp_fixed_next(state);
+        for (int i = 0; i < 8 && off < len; i++, off++) {
+            out[off] = (uint8_t)(value >> (i * 8));
+        }
+    }
+}
+
+static void smp_derive_fixed_bond_keys(const uint8_t own_addr[6],
+                                       struct smp_bond_keys *keys) {
+    uint64_t state = 0x6a09e667f3bcc909ULL;
+    for (int i = 0; i < 6; i++) {
+        state ^= own_addr[i];
+        state = state * 0x9e3779b97f4a7c15ULL + 0xd1b54a32d192ed03ULL;
+    }
+    smp_fixed_fill(keys->ltk, 16, &state);
+    smp_fixed_fill(keys->rand, 8, &state);
+    uint8_t ediv_bytes[2];
+    smp_fixed_fill(ediv_bytes, 2, &state);
+    keys->ediv = (uint16_t)(ediv_bytes[0] | ((uint16_t)ediv_bytes[1] << 8));
+    if (keys->ediv == 0) {
+        keys->ediv = 0x4d48;
+    }
+    int rand_zero = 1;
+    for (int i = 0; i < 8; i++) {
+        if (keys->rand[i] != 0) {
+            rand_zero = 0;
+        }
+    }
+    if (rand_zero) {
+        keys->rand[0] = 0xa5;
+    }
+    smp_fixed_fill(keys->irk, 16, &state);
+    int irk_zero = 1;
+    for (int i = 0; i < 16; i++) {
+        if (keys->irk[i] != 0) {
+            irk_zero = 0;
+        }
+    }
+    if (irk_zero) {
+        keys->irk[0] = 0x5a;
+    }
+}
+
+static uint8_t smp_pairing_responder_key_dist(uint8_t req_auth, uint8_t req_rkey) {
+    if ((req_auth & 0x01) == 0) {
+        return 0;
+    }
+    /* EncKey (LTK/EDIV/Rand) and, when requested, IdKey (IRK + identity address). */
+    return (uint8_t)(req_rkey & 0x03);
+}
+
+static void smp_build_pairing_response(const uint8_t req[7], uint8_t rsp[7]) {
+    uint8_t bond = (req[3] & 0x01) != 0;
+    uint8_t max_key = req[4] < 0x10 ? req[4] : 0x10;
+    rsp[0] = 0x02;
+    rsp[1] = 0x03; /* NoInputNoOutput */
+    rsp[2] = 0x00; /* OOB not present */
+    rsp[3] = bond ? 0x01 : 0x00; /* Just Works, legacy, bonding */
+    rsp[4] = max_key;
+    rsp[5] = 0x00; /* no initiator keys requested from the central */
+    rsp[6] = smp_pairing_responder_key_dist(req[3], req[6]);
+}
+
+static int smp_build_bond_key_pdus(const struct smp_bond_keys *keys,
+                                   const uint8_t own_addr[6], uint8_t key_dist,
+                                   struct smp_key_pdu out[4]) {
+    int count = 0;
+    if ((key_dist & 0x01) != 0) {
+        out[count].len = 17;
+        out[count].data[0] = 0x06; /* Encryption Information */
+        ble_memcpy(&out[count].data[1], keys->ltk, 16);
+        count++;
+        out[count].len = 11;
+        out[count].data[0] = 0x07; /* Master Identification */
+        out[count].data[1] = (uint8_t)(keys->ediv & 0xff);
+        out[count].data[2] = (uint8_t)(keys->ediv >> 8);
+        ble_memcpy(&out[count].data[3], keys->rand, 8);
+        count++;
+    }
+    if ((key_dist & 0x02) != 0) {
+        out[count].len = 17;
+        out[count].data[0] = 0x08; /* Identity Information */
+        ble_memcpy(&out[count].data[1], keys->irk, 16);
+        count++;
+        out[count].len = 8;
+        out[count].data[0] = 0x09; /* Identity Address Information */
+        out[count].data[1] = 0x00; /* public address */
+        ble_memcpy(&out[count].data[2], own_addr, 6);
+        count++;
+    }
+    return count;
+}
+
+static int smp_bond_key_matches(const struct smp_bond_keys *keys,
+                                const uint8_t rand_value[8], uint16_t ediv) {
+    if (ediv != keys->ediv) {
+        return 0;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (rand_value[i] != keys->rand[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* ---------- OS-dependent application (skipped for host unit tests) ---------- */
 #ifndef BLE_HOST_TEST
 
@@ -1122,6 +1381,80 @@ static void queue_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t pdu_l
     flush_acl(fd);
 }
 
+#define HID_TEST_KEY_USAGE_A 0x04
+#define HID_TEST_KEY_DELAY_MS 500
+#define HID_TEST_KEY_RELEASE_MS 30
+
+static int g_hid_test_key_state; /* 0 idle, 1 waiting press, 2 waiting release */
+static int g_hid_test_key_done;
+static uint32_t g_hid_test_key_wait_ms;
+static uint16_t g_hid_test_key_handle;
+
+static void hid_queue_input_report(int fd, uint16_t value_handle, const uint8_t report[8]) {
+    uint8_t pdu[11];
+    pdu[0] = 0x1b; /* ATT Handle Value Notification */
+    pdu[1] = (uint8_t)(value_handle & 0xff);
+    pdu[2] = (uint8_t)(value_handle >> 8);
+    ble_memcpy(&pdu[3], report, 8);
+    queue_l2cap(fd, ATT_CID, pdu, 11);
+}
+
+static void hid_test_key_reset_connection(void) {
+    g_hid_test_key_state = 0;
+    g_hid_test_key_done = 0;
+    g_hid_test_key_wait_ms = 0;
+    g_hid_test_key_handle = 0;
+}
+
+static void hid_test_key_schedule(uint16_t cccd_handle) {
+    if (g_conn == 0xffff || g_hid_test_key_done || g_hid_test_key_state != 0) {
+        return;
+    }
+    g_hid_test_key_handle = cccd_handle == HANDLE_HID_BOOT_INPUT_CCCD
+                                ? HANDLE_HID_BOOT_INPUT_VALUE
+                                : HANDLE_HID_INPUT_REPORT_VALUE;
+    g_hid_test_key_state = 1;
+    g_hid_test_key_wait_ms = HID_TEST_KEY_DELAY_MS;
+    log_reset();
+    log_str("BLE_HID_TEST_KEY scheduled handle=0x");
+    log_hex(g_hid_test_key_handle, 4);
+    log_str(" delay_ms=");
+    log_u32(HID_TEST_KEY_DELAY_MS);
+    log_flush();
+}
+
+static void hid_test_key_tick(int fd, uint32_t elapsed_ms) {
+    if (g_hid_test_key_state == 0 || g_conn == 0xffff) {
+        return;
+    }
+    if (g_hid_test_key_wait_ms > elapsed_ms) {
+        g_hid_test_key_wait_ms -= elapsed_ms;
+        return;
+    }
+    g_hid_test_key_wait_ms = 0;
+    if (g_hid_test_key_state == 1) {
+        uint8_t press[8] = {0, 0, HID_TEST_KEY_USAGE_A, 0, 0, 0, 0, 0};
+        hid_queue_input_report(fd, g_hid_test_key_handle, press);
+        log_reset();
+        log_str("BLE_HID_TEST_KEY phase=press handle=0x");
+        log_hex(g_hid_test_key_handle, 4);
+        log_str(" usage=0x");
+        log_hex(HID_TEST_KEY_USAGE_A, 2);
+        log_flush();
+        g_hid_test_key_state = 2;
+        g_hid_test_key_wait_ms = HID_TEST_KEY_RELEASE_MS;
+    } else {
+        uint8_t release[8] = {0};
+        hid_queue_input_report(fd, g_hid_test_key_handle, release);
+        log_reset();
+        log_str("BLE_HID_TEST_KEY phase=release handle=0x");
+        log_hex(g_hid_test_key_handle, 4);
+        log_flush();
+        g_hid_test_key_state = 0;
+        g_hid_test_key_done = 1;
+    }
+}
+
 static void send_advertising_enable(int fd) {
     uint8_t enable = 1;
     hci_send_cmd(fd, 0x200a, &enable, 1);
@@ -1181,9 +1514,7 @@ static int g_smp_local_key_dist;
 static int g_smp_remote_key_dist;
 static int g_smp_enc_pairing;
 static int g_smp_has_ltk;
-static uint8_t g_smp_ltk[16];
-static uint8_t g_smp_ltk_rand[8];
-static uint16_t g_smp_ltk_ediv;
+static struct smp_bond_keys g_smp_bond_keys;
 static uint64_t g_prng_state = 0x9e3779b97f4a7c15ULL;
 
 static uint64_t prng_next(void) {
@@ -1302,15 +1633,9 @@ static void smp_handle(int fd, const uint8_t *pdu, uint16_t len) {
         }
         int bond = (req_auth & 0x01) != 0;
         g_smp_bond = bond;
-        g_smp_local_key_dist = 0;
-        g_smp_remote_key_dist = (bond && (req_rkey & 0x01)) ? 0x01 : 0;
-        g_smp_pres[0] = 0x02;
-        g_smp_pres[1] = 0x03; /* NoInputNoOutput */
-        g_smp_pres[2] = 0x00; /* OOB not present */
-        g_smp_pres[3] = bond ? 0x01 : 0x00; /* Just Works, legacy, bonding */
-        g_smp_pres[4] = 0x10; /* 16-byte key */
-        g_smp_pres[5] = (uint8_t)g_smp_local_key_dist;
-        g_smp_pres[6] = (uint8_t)g_smp_remote_key_dist;
+        smp_build_pairing_response(pdu, g_smp_pres);
+        g_smp_local_key_dist = g_smp_pres[5];
+        g_smp_remote_key_dist = g_smp_pres[6];
 
         ble_memset(g_smp_tk, 0, sizeof(g_smp_tk));
         ble_memset(g_smp_confirm_remote, 0, sizeof(g_smp_confirm_remote));
@@ -1417,35 +1742,31 @@ static void smp_handle(int fd, const uint8_t *pdu, uint16_t len) {
     }
 }
 
+static void smp_init_bond_keys(void) {
+    smp_derive_fixed_bond_keys(g_own_addr, &g_smp_bond_keys);
+    g_smp_has_ltk = 1;
+}
+
 static void smp_distribute_bond_keys(int fd) {
-    if (!g_smp_bond || !(g_smp_remote_key_dist & 0x01)) {
+    if (!g_smp_bond || g_smp_remote_key_dist == 0) {
         return;
     }
-    fill_random(g_smp_ltk, 16);
-    fill_random(g_smp_ltk_rand, 8);
-    uint8_t ediv_bytes[2];
-    fill_random(ediv_bytes, 2);
-    g_smp_ltk_ediv = (uint16_t)(ediv_bytes[0] | ((uint16_t)ediv_bytes[1] << 8));
+    struct smp_key_pdu pdus[4];
+    int count = smp_build_bond_key_pdus(&g_smp_bond_keys, g_own_addr,
+                                        (uint8_t)g_smp_remote_key_dist, pdus);
+    for (int i = 0; i < count; i++) {
+        smp_send_pdu(fd, pdus[i].data, pdus[i].len);
+    }
     g_smp_has_ltk = 1;
-
-    uint8_t encrypt_info[17];
-    encrypt_info[0] = 0x06;
-    ble_memcpy(&encrypt_info[1], g_smp_ltk, 16);
-    uint8_t master_ident[11];
-    master_ident[0] = 0x07;
-    master_ident[1] = (uint8_t)(g_smp_ltk_ediv & 0xff);
-    master_ident[2] = (uint8_t)(g_smp_ltk_ediv >> 8);
-    ble_memcpy(&master_ident[3], g_smp_ltk_rand, 8);
-    smp_send_pdu(fd, encrypt_info, 17);
-    smp_send_pdu(fd, master_ident, 11);
 
     log_reset();
     log_str("BLE_SMP_KEYS_SENT ediv=0x");
-    log_hex(g_smp_ltk_ediv, 4);
+    log_hex(g_smp_bond_keys.ediv, 4);
     log_str(" rand=");
     for (int i = 0; i < 8; i++) {
-        log_hex(g_smp_ltk_rand[i], 2);
+        log_hex(g_smp_bond_keys.rand[i], 2);
     }
+    log_str((g_smp_remote_key_dist & 0x02) ? " idkey=1" : " idkey=0");
     log_flush();
 }
 
@@ -1505,6 +1826,7 @@ static int ble_init(int fd) {
         }
         log_flush();
     }
+    smp_init_bond_keys();
     prng_seed();
 
     /* LE Set Event Mask: connection complete, connection update, remote
@@ -1552,17 +1874,24 @@ static int ble_init(int fd) {
         return 0;
     }
 
-    /* LE Set Advertising Data: flags, custom service UUID 0xA000, name. */
+    /* LE Set Advertising Data: flags, HID + custom service UUIDs, keyboard
+     * appearance, and name. */
     ble_memset(params, 0, 32);
     uint8_t ad[31];
     uint16_t ad_len = 0;
     ad[ad_len++] = 0x02;
     ad[ad_len++] = 0x01;
     ad[ad_len++] = 0x06;
+    ad[ad_len++] = 0x05;
+    ad[ad_len++] = 0x03; /* complete list of 16-bit service UUIDs */
+    ad[ad_len++] = (uint8_t)(SERVICE_HID & 0xff);
+    ad[ad_len++] = (uint8_t)(SERVICE_HID >> 8);
+    ad[ad_len++] = (uint8_t)(SERVICE_CUSTOM & 0xff);
+    ad[ad_len++] = (uint8_t)(SERVICE_CUSTOM >> 8);
     ad[ad_len++] = 0x03;
-    ad[ad_len++] = 0x03;
-    ad[ad_len++] = 0x00;
-    ad[ad_len++] = 0xa0;
+    ad[ad_len++] = 0x19; /* appearance */
+    ad[ad_len++] = (uint8_t)(APPEARANCE_HID_KEYBOARD & 0xff);
+    ad[ad_len++] = (uint8_t)(APPEARANCE_HID_KEYBOARD >> 8);
     const char *name = "StarryS31";
     uint32_t name_len = ble_strlen(name);
     ad[ad_len++] = (uint8_t)(name_len + 1);
@@ -1619,7 +1948,9 @@ static void handle_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t len)
         log_flush();
         if (ev.notify_changed) {
             log_reset();
-            log_str("BLE_NOTIFY enabled=");
+            log_str("BLE_NOTIFY handle=0x");
+            log_hex(ev.notify_handle, 4);
+            log_str(" enabled=");
             log_u32((uint32_t)ev.notify_enabled);
             log_flush();
         }
@@ -1637,6 +1968,9 @@ static void handle_l2cap(int fd, uint16_t cid, const uint8_t *pdu, uint16_t len)
         }
         for (int i = 0; i < n; i++) {
             queue_l2cap(fd, ATT_CID, replies[i], reply_lens[i]);
+        }
+        if (ev.hid_input_notify_changed && ev.notify_enabled) {
+            hid_test_key_schedule(ev.notify_handle);
         }
     } else if (cid == SMP_CID) {
         smp_handle(fd, pdu, len);
@@ -1726,6 +2060,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
             g_conn = 0xffff;
             l2cap_len = 0;
             smp_reset_session();
+            hid_test_key_reset_connection();
             pending_head = 0;
             pending_count = 0;
             log_reset();
@@ -1819,6 +2154,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 ble_memcpy(g_peer_addr, &p[6], 6);
                 l2cap_len = 0;
                 smp_reset_session();
+                hid_test_key_reset_connection();
                 pending_head = 0;
                 pending_count = 0;
                 log_reset();
@@ -1895,9 +2231,9 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 g_smp_state == SMP_WAIT_ENCRYPT) {
                 smp_send_ltk_reply(fd, handle, g_smp_stk);
                 source = "stk";
-            } else if (handle == g_conn && g_smp_has_ltk && ediv == g_smp_ltk_ediv &&
-                       ble_memcmp(rand_value, g_smp_ltk_rand, 8) == 0) {
-                smp_send_ltk_reply(fd, handle, g_smp_ltk);
+            } else if (handle == g_conn && g_smp_has_ltk &&
+                       smp_bond_key_matches(&g_smp_bond_keys, rand_value, ediv)) {
+                smp_send_ltk_reply(fd, handle, g_smp_bond_keys.ltk);
                 source = "bond";
             } else {
                 smp_send_ltk_negative(fd, handle);
@@ -1940,12 +2276,14 @@ static void app_main(void) {
             continue;
         }
         log_reset();
-        log_str("BLE_ADVERTISING_STARTED name=StarryS31 service=0xa000 char=0xa001 notify_cccd=0x0012");
+        log_str("BLE_ADVERTISING_STARTED name=StarryS31 services=0x1812,0xa000 appearance=0x03c1 char=0xa001 notify_cccd=0x0012 hid_input_cccd=0x001f");
         log_flush();
         g_conn = 0xffff;
+        hid_test_key_reset_connection();
         pending_head = 0;
         pending_count = 0;
         for (;;) {
+            int idle = 0;
             int n = read_packet(fd, pkt, sizeof(pkt));
             if (n > 0) {
                 if (pkt[0] == 0x04) {
@@ -1971,6 +2309,10 @@ static void app_main(void) {
                 sleep_ms(1);
             } else {
                 sleep_ms(1);
+                idle = 1;
+            }
+            if (idle && g_conn != 0xffff) {
+                hid_test_key_tick(fd, 1);
             }
             flush_acl(fd);
         }
