@@ -1421,9 +1421,15 @@ static int ble_init(int fd) {
         return 0;
     }
 
-    /* Standard event mask: Disconnection Complete (bit 4), Encryption Change
-     * (bit 7), Encryption Key Refresh Complete (bit 23). */
-    uint8_t std_mask[8] = {0x90, 0x00, 0x80, 0, 0, 0, 0, 0};
+    /* Standard HCI event mask: bit N enables event code N + 1.
+     * Disconnection Complete (0x05, bit 4), Encryption Change (0x08, bit 7),
+     * Command Complete/Status (0x0e/0x0f, bits 13-14), Hardware Error (0x10,
+     * bit 15), Number Of Completed Packets (0x13, bit 18), Data Buffer
+     * Overflow (0x1a, bit 25), Encryption Key Refresh Complete (0x30, bit 47)
+     * and LE Meta Event (0x3e, bit 61).  LE Connection Complete, Enhanced
+     * Connection Complete and LE LTK Request are subevents of LE Meta, so
+     * bit 61 is required in addition to the LE event mask. */
+    uint8_t std_mask[8] = {0x90, 0xE0, 0x04, 0x02, 0x00, 0x80, 0x00, 0x20};
     if (!hci_send_cmd(fd, 0x0c01, std_mask, 8) ||
         !wait_command_complete(fd, 0x0c01, reply, &rlen, &status) || status != 0) {
         log_reset();
