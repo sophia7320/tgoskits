@@ -22,6 +22,8 @@ pub(crate) mod drm_file;
 mod drm_poll;
 pub mod event;
 mod fb;
+#[cfg(all(target_arch = "riscv32", feature = "esp32s31-hosted"))]
+pub(crate) mod hci;
 #[cfg(feature = "sg2002")]
 pub mod ion;
 mod irq_service;
@@ -600,6 +602,19 @@ fn builder(
         )
         .into_ops(),
     );
+    #[cfg(all(target_arch = "riscv32", feature = "esp32s31-hosted"))]
+    if hci::supported() {
+        root.add(
+            "hci0",
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceId::new(10, 224),
+                hci::device(),
+            )
+            .into_ops(),
+        );
+    }
     root.add(
         "rtc0",
         DeviceNode::new(

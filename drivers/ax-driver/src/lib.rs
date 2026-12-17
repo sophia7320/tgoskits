@@ -76,6 +76,8 @@ mod cv181x;
 mod dma_windows;
 /// Host driver discovery and binding error types.
 pub mod error;
+#[cfg(feature = "esp32s31-hosted")]
+pub mod esp_hosted;
 mod irq_binding;
 /// Physical MMIO mapping helpers used by host drivers.
 pub mod mmio;
