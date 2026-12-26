@@ -201,14 +201,26 @@ static void add_cccd(uint16_t handle, uint8_t kind) {
     add_attr(handle, UUID_CCCD, value, 2, 1, 0, kind);
 }
 
-static void att_reset(const char *device_name) {
-    attr_count = 0;
+static void att_reset_connection(void) {
     att_mtu = DEFAULT_MTU;
     custom_notify_enabled = 0;
     hid_input_notify_enabled = 0;
     hid_boot_input_notify_enabled = 0;
     prepare_active = 0;
+    prepare_handle = 0;
     prepare_len = 0;
+    for (int i = 0; i < attr_count; i++) {
+        if (attrs[i].cccd != CCCD_NONE) {
+            attrs[i].value[0] = 0;
+            attrs[i].value[1] = 0;
+            attrs[i].value_len = 2;
+        }
+    }
+}
+
+static void att_reset(const char *device_name) {
+    attr_count = 0;
+    att_reset_connection();
 
     /* Generic Access (0x1800). */
     add_service(0x0001, SERVICE_GENERIC_ACCESS);
@@ -242,7 +254,7 @@ static void att_reset(const char *device_name) {
     add_service(0x000f, SERVICE_CUSTOM);
     add_char_decl(0x0010, 0x1a, HANDLE_CUSTOM_VALUE, UUID_CUSTOM_CHAR);
     add_attr(HANDLE_CUSTOM_VALUE, UUID_CUSTOM_CHAR,
-             (const uint8_t *)"StarryS31 BLE", 14, 1, 1, 0);
+             (const uint8_t *)"StarryS31 BLE", (uint16_t)ble_strlen("StarryS31 BLE"), 1, 1, 0);
     add_cccd(HANDLE_CUSTOM_CCCD, CCCD_CUSTOM);
 
     /* HID over GATT keyboard service (0x1812). */
@@ -409,6 +421,10 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
     }
     uint8_t opcode = req[0];
     uint16_t mtu = att_mtu;
+    if (req_len > mtu) {
+        att_error(replies, reply_lens, &out_count, max_replies, opcode, 0, 0x04);
+        return out_count;
+    }
 
     switch (opcode) {
     case 0x02: { /* Exchange MTU */
@@ -713,6 +729,10 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
         uint16_t offset = (uint16_t)(req[3] | ((uint16_t)req[4] << 8));
         const uint8_t *data = &req[5];
         uint16_t data_len = (uint16_t)(req_len - 5);
+        if ((uint32_t)5 + data_len > ATT_MAX_PDU) {
+            att_error(replies, reply_lens, &out_count, max_replies, 0x16, handle, 0x0d);
+            break;
+        }
         int index = att_find(handle);
         if (index < 0) {
             att_error(replies, reply_lens, &out_count, max_replies, 0x16, handle, 0x01);
@@ -724,7 +744,7 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
         }
         if (prepare_active) {
             if (offset != prepare_len || prepare_handle != handle ||
-                offset + data_len > ATTR_VALUE_MAX) {
+                (uint32_t)offset + data_len > ATTR_VALUE_MAX) {
                 att_error(replies, reply_lens, &out_count, max_replies, 0x16, handle, 0x09);
                 break;
             }
@@ -1063,8 +1083,39 @@ static int smp_bond_key_matches(const struct smp_bond_keys *keys,
     return 1;
 }
 
+/* ---------- ACL flow control state (shared with connection lifecycle) ---------- */
+
+#define ACL_DEFAULT_MTU 27
+#define ACL_DEFAULT_CREDITS 4
+
+static uint16_t g_conn = 0xffff;
+static uint16_t g_acl_mtu = ACL_DEFAULT_MTU;
+static uint16_t g_acl_credit_limit = ACL_DEFAULT_CREDITS;
+static uint16_t g_acl_credits = ACL_DEFAULT_CREDITS;
+static uint16_t l2cap_len;
+
+static void acl_configure_buffer(uint16_t mtu, uint16_t packets) {
+    g_acl_mtu = mtu != 0 ? mtu : ACL_DEFAULT_MTU;
+    g_acl_credit_limit = packets != 0 ? packets : ACL_DEFAULT_CREDITS;
+    g_acl_credits = g_acl_credit_limit;
+}
+
+static void acl_reset_connection(uint16_t handle) {
+    g_conn = handle;
+    l2cap_len = 0;
+    g_acl_credits = g_acl_credit_limit;
+}
+
+static void acl_complete_packets(uint16_t handle, uint16_t count) {
+    if (handle == g_conn) {
+        g_acl_credits = (uint16_t)(g_acl_credits + count);
+    }
+}
+
 /* ---------- OS-dependent application (skipped for host unit tests) ---------- */
 #ifndef BLE_HOST_TEST
+
+static uint8_t l2cap_buf[512];
 
 #define SYS_openat 56
 #define SYS_close 57
@@ -1290,12 +1341,6 @@ static int wait_command_complete(int fd, uint16_t opcode, uint8_t *params_out,
     }
     return 0;
 }
-
-static uint16_t g_conn = 0xffff;
-static uint16_t g_acl_mtu = 27;
-static uint16_t g_acl_credits = 4;
-static uint8_t l2cap_buf[512];
-static uint16_t l2cap_len;
 
 #define PENDING_ACL_MAX 16
 #define PENDING_ACL_SIZE 300
@@ -1843,11 +1888,7 @@ static int ble_init(int fd) {
 
     if (hci_send_cmd(fd, 0x2002, 0, 0) &&
         wait_command_complete(fd, 0x2002, reply, &rlen, &status) && status == 0 && rlen >= 3) {
-        g_acl_mtu = (uint16_t)(reply[0] | ((uint16_t)reply[1] << 8));
-        if (g_acl_mtu == 0) {
-            g_acl_mtu = 27;
-        }
-        g_acl_credits = reply[2] ? reply[2] : 4;
+        acl_configure_buffer((uint16_t)(reply[0] | ((uint16_t)reply[1] << 8)), reply[2]);
         log_reset();
         log_str("BLE_HCI_LE_BUFFER mtu=");
         log_u32(g_acl_mtu);
@@ -2057,8 +2098,8 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
         uint16_t handle = (uint16_t)(p[1] | ((uint16_t)p[2] << 8));
         uint8_t reason = p[3];
         if (status == 0 && handle == g_conn) {
-            g_conn = 0xffff;
-            l2cap_len = 0;
+            acl_reset_connection(0xffff);
+            att_reset_connection();
             smp_reset_session();
             hid_test_key_reset_connection();
             pending_head = 0;
@@ -2138,9 +2179,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
         for (uint8_t i = 0; i < handles && (uint16_t)(1 + (i + 1) * 4) <= plen; i++) {
             uint16_t handle = (uint16_t)(p[1 + i * 4] | ((uint16_t)p[2 + i * 4] << 8));
             uint16_t count = (uint16_t)(p[3 + i * 4] | ((uint16_t)p[4 + i * 4] << 8));
-            if (handle == g_conn) {
-                g_acl_credits = (uint16_t)(g_acl_credits + count);
-            }
+            acl_complete_packets(handle, count);
         }
         flush_acl(fd);
     } else if (code == 0x3e && plen >= 1) { /* LE Meta */
@@ -2149,10 +2188,10 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
             uint8_t status = p[1];
             if (status == 0 && plen >= 12) {
                 uint16_t handle = (uint16_t)(p[2] | ((uint16_t)p[3] << 8));
-                g_conn = handle;
+                acl_reset_connection(handle);
+                att_reset_connection();
                 g_peer_addr_type = p[5];
                 ble_memcpy(g_peer_addr, &p[6], 6);
-                l2cap_len = 0;
                 smp_reset_session();
                 hid_test_key_reset_connection();
                 pending_head = 0;
@@ -2278,7 +2317,7 @@ static void app_main(void) {
         log_reset();
         log_str("BLE_ADVERTISING_STARTED name=StarryS31 services=0x1812,0xa000 appearance=0x03c1 char=0xa001 notify_cccd=0x0012 hid_input_cccd=0x001f");
         log_flush();
-        g_conn = 0xffff;
+        acl_reset_connection(0xffff);
         hid_test_key_reset_connection();
         pending_head = 0;
         pending_count = 0;

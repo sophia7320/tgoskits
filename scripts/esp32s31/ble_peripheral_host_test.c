@@ -64,7 +64,7 @@ static void test_reads(void) {
 
     const uint8_t read_custom[3] = {0x0a, 0x11, 0x00};
     n = call_att(read_custom, 3, replies, lens, &ev);
-    assert(n == 1 && lens[0] == 15 && memcmp(&replies[0][1], "StarryS31 BLE", 14) == 0);
+    assert(n == 1 && lens[0] == 14 && memcmp(&replies[0][1], "StarryS31 BLE", 13) == 0);
 
     const uint8_t read_blob[5] = {0x0c, 0x03, 0x00, 0x06, 0x00};
     n = call_att(read_blob, 5, replies, lens, &ev);
@@ -421,6 +421,138 @@ static void test_smp_key_distribution(void) {
     assert(!smp_bond_key_matches(&keys_a, keys_a.rand, (uint16_t)(keys_a.ediv ^ 1)));
 }
 
+static void test_prepare_write_bounds(void) {
+    att_reset("StarryS31");
+    uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
+    uint16_t lens[ATT_MAX_REPLIES];
+    struct att_event ev;
+
+    /* The default 23-byte MTU rejects an oversized Prepare Write PDU. */
+    uint8_t oversized[ATT_MAX_PDU + 1];
+    oversized[0] = 0x16;
+    oversized[1] = HANDLE_CUSTOM_VALUE & 0xff;
+    oversized[2] = HANDLE_CUSTOM_VALUE >> 8;
+    oversized[3] = 0;
+    oversized[4] = 0;
+    memset(&oversized[5], 0x41, sizeof(oversized) - 5);
+    int n = call_att(oversized, sizeof(oversized), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x01 && replies[0][1] == 0x16 &&
+           replies[0][4] == 0x04);
+    assert(!prepare_active);
+
+    /* After MTU exchange, a full 128-byte Prepare Write fits the response. */
+    uint8_t exchange[3] = {0x02, ATT_MAX_PDU, 0x00};
+    n = call_att(exchange, sizeof(exchange), replies, lens, &ev);
+    assert(n == 1 && att_mtu == ATT_MAX_PDU);
+
+    uint8_t max_pdu[ATT_MAX_PDU];
+    max_pdu[0] = 0x16;
+    max_pdu[1] = HANDLE_CUSTOM_VALUE & 0xff;
+    max_pdu[2] = HANDLE_CUSTOM_VALUE >> 8;
+    max_pdu[3] = 0;
+    max_pdu[4] = 0;
+    for (int i = 5; i < ATT_MAX_PDU; i++) {
+        max_pdu[i] = (uint8_t)i;
+    }
+    n = call_att(max_pdu, sizeof(max_pdu), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x17 && lens[0] == ATT_MAX_PDU);
+    uint8_t execute[2] = {0x18, 0x01};
+    n = call_att(execute, sizeof(execute), replies, lens, &ev);
+    assert(n >= 1 && replies[0][0] == 0x19);
+    int custom = att_find(HANDLE_CUSTOM_VALUE);
+    assert(custom >= 0 && attrs[custom].value_len == ATT_MAX_PDU - 5);
+    assert(attrs[custom].value[0] == 5);
+    assert(attrs[custom].value[ATT_MAX_PDU - 6] == ATT_MAX_PDU - 1);
+
+    /* Defense in depth: a payload that does not fit the response buffer is
+       rejected even if att_mtu is inconsistent with the PDU buffer bound. */
+    att_mtu = ATT_MAX_PDU + 32;
+    n = call_att(oversized, sizeof(oversized), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x01 && replies[0][1] == 0x16 &&
+           replies[0][4] == 0x0d);
+    assert(!prepare_active);
+}
+
+static void test_connection_reset_clears_att_state(void) {
+    att_reset("StarryS31");
+    uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
+    uint16_t lens[ATT_MAX_REPLIES];
+    struct att_event ev;
+
+    uint8_t exchange[3] = {0x02, ATT_MAX_PDU, 0x00};
+    int n = call_att(exchange, sizeof(exchange), replies, lens, &ev);
+    assert(n == 1 && att_mtu == ATT_MAX_PDU);
+
+    const uint8_t cccd_handles[3] = {
+        HANDLE_CUSTOM_CCCD,
+        HANDLE_HID_INPUT_REPORT_CCCD,
+        HANDLE_HID_BOOT_INPUT_CCCD,
+    };
+    for (int i = 0; i < 3; i++) {
+        uint8_t enable[5] = {0x12, (uint8_t)(cccd_handles[i] & 0xff),
+                             (uint8_t)(cccd_handles[i] >> 8), 0x01, 0x00};
+        n = call_att(enable, sizeof(enable), replies, lens, &ev);
+        assert(n == 1 && replies[0][0] == 0x13);
+    }
+    assert(custom_notify_enabled && hid_input_notify_enabled &&
+           hid_boot_input_notify_enabled);
+
+    uint8_t prepare[8] = {0x16, HANDLE_CUSTOM_VALUE & 0xff,
+                          HANDLE_CUSTOM_VALUE >> 8, 0x00, 0x00, 'a', 'b', 'c'};
+    n = call_att(prepare, sizeof(prepare), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x17);
+    assert(prepare_active && prepare_len == 3);
+
+    att_reset_connection();
+    assert(att_mtu == DEFAULT_MTU);
+    assert(!custom_notify_enabled && !hid_input_notify_enabled &&
+           !hid_boot_input_notify_enabled);
+    assert(!prepare_active && prepare_len == 0);
+    for (int i = 0; i < 3; i++) {
+        int index = att_find(cccd_handles[i]);
+        assert(index >= 0 && attrs[index].value_len == 2);
+        assert(attrs[index].value[0] == 0 && attrs[index].value[1] == 0);
+    }
+
+    /* A pending prepare from the previous connection is never executed. */
+    uint8_t execute[2] = {0x18, 0x01};
+    n = call_att(execute, sizeof(execute), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x19);
+    int custom = att_find(HANDLE_CUSTOM_VALUE);
+    assert(custom >= 0 && attrs[custom].value_len == 13 &&
+           memcmp(attrs[custom].value, "StarryS31 BLE", 13) == 0);
+
+    /* Writes no longer emit notifications until the new client subscribes. */
+    uint8_t write_value[6] = {0x12, HANDLE_CUSTOM_VALUE & 0xff,
+                              HANDLE_CUSTOM_VALUE >> 8, 'x', 'y', 'z'};
+    n = call_att(write_value, sizeof(write_value), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x13);
+}
+
+static void test_acl_credit_reset_and_handle_matching(void) {
+    acl_configure_buffer(27, 7);
+    acl_reset_connection(0x0040);
+    assert(g_conn == 0x0040 && g_acl_mtu == 27 && g_acl_credits == 7);
+
+    g_acl_credits = 0;
+    acl_complete_packets(0x0041, 2);
+    assert(g_acl_credits == 0);
+
+    acl_reset_connection(0xffff);
+    assert(g_conn == 0xffff && g_acl_credits == 7);
+    acl_reset_connection(0x0055);
+    assert(g_acl_credits == 7 && g_acl_credits == g_acl_credit_limit);
+    acl_complete_packets(0x0055, 2);
+    assert(g_acl_credits == 9);
+    acl_complete_packets(0x0040, 3);
+    assert(g_acl_credits == 9);
+
+    acl_configure_buffer(0, 0);
+    assert(g_acl_mtu == ACL_DEFAULT_MTU);
+    assert(g_acl_credit_limit == ACL_DEFAULT_CREDITS);
+    assert(g_acl_credits == ACL_DEFAULT_CREDITS);
+}
+
 int main(void) {
     test_smp_crypto();
     test_smp_key_distribution();
@@ -431,6 +563,9 @@ int main(void) {
     test_hid_writes_and_cccds();
     test_write_read_only_rejected();
     test_exchange_mtu();
+    test_prepare_write_bounds();
+    test_connection_reset_clears_att_state();
+    test_acl_credit_reset_and_handle_matching();
     puts("ble_peripheral host tests passed");
     return 0;
 }
