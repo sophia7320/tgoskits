@@ -14,7 +14,6 @@ bitflags.workspace = true
 bytemuck = { workspace = true, default-features = true }
 cfg-if.workspace = true
 derive_more.workspace = true
-event-listener = { version = "5.4", default-features = false }
 ax-runtime.workspace = true
 linux-raw-sys = { version = "0.12", default-features = false, features = [
     "general",

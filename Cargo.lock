@@ -8809,7 +8809,6 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "derive_more",
- "event-listener",
  "extern-trait",
  "linux-raw-sys",
  "log",
