@@ -144,6 +144,7 @@ struct ConnectOp {
     handshake: Option<Wpa2Handshake>,
     keys: Option<HandshakeKeys>,
     assoc_ok: bool,
+    teardown: Option<DisconnectOp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +178,7 @@ struct AccessPointOp {
     channel: u8,
     stage: AccessPointStage,
     expected_seq: u16,
+    teardown: Option<DisconnectOp>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -703,6 +705,7 @@ impl CoreState {
         let op = match op_input {
             OpInput::Connect { ssid, pmk, entropy } => {
                 let secured = pmk.is_some();
+                let teardown = self.begin_teardown();
                 Op::Connect(Box::new(ConnectOp {
                     ssid,
                     secured,
@@ -719,14 +722,19 @@ impl CoreState {
                     handshake: None,
                     keys: None,
                     assoc_ok: false,
+                    teardown,
                 }))
             }
-            OpInput::AccessPoint { ssid, channel } => Op::AccessPoint(Box::new(AccessPointOp {
-                ssid,
-                channel,
-                stage: AccessPointStage::SendInit,
-                expected_seq: 0,
-            })),
+            OpInput::AccessPoint { ssid, channel } => {
+                let teardown = self.begin_teardown();
+                Op::AccessPoint(Box::new(AccessPointOp {
+                    ssid,
+                    channel,
+                    stage: AccessPointStage::SendInit,
+                    expected_seq: 0,
+                    teardown,
+                }))
+            }
             OpInput::Disconnect => {
                 if !self.started {
                     return Ok(StepAction::Complete);
@@ -764,6 +772,7 @@ impl CoreState {
         if self.op.is_some() && now_nanos >= self.deadline_nanos {
             self.op = None;
             self.retry_at = None;
+            self.clear_link();
             let error = EspError::Timeout;
             self.last_error = Some(error.to_string());
             return Step::Failed(error);
@@ -771,6 +780,7 @@ impl CoreState {
         if let Some(error) = self.op_error.take() {
             self.op = None;
             self.retry_at = None;
+            self.clear_link();
             self.last_error = Some(error.to_string());
             return Step::Failed(error);
         }
@@ -794,6 +804,7 @@ impl CoreState {
             Ok(StepAction::Complete) => Step::Complete,
             Err(error) => {
                 self.retry_at = None;
+                self.clear_link();
                 self.last_error = Some(error.to_string());
                 Step::Failed(error)
             }
@@ -814,6 +825,12 @@ impl CoreState {
         now_nanos: u64,
     ) -> Result<StepAction, EspError> {
         for _ in 0..32 {
+            if let Some(teardown) = connect.teardown.as_mut() {
+                if let Some(action) = self.advance_teardown(teardown, now_nanos)? {
+                    return Ok(action);
+                }
+                connect.teardown = None;
+            }
             match connect.stage {
                 ConnectStage::SendInit => {
                     let data = cmd_init_interface_data();
@@ -834,6 +851,7 @@ impl CoreState {
                     match response.status {
                         CMD_RESPONSE_SUCCESS => {
                             self.started = true;
+                            self.mode = Mode::Station;
                             connect.stage = ConnectStage::SendScan;
                         }
                         CMD_RESPONSE_BUSY => {
@@ -1213,6 +1231,12 @@ impl CoreState {
         now_nanos: u64,
     ) -> Result<StepAction, EspError> {
         for _ in 0..8 {
+            if let Some(teardown) = ap.teardown.as_mut() {
+                if let Some(action) = self.advance_teardown(teardown, now_nanos)? {
+                    return Ok(action);
+                }
+                ap.teardown = None;
+            }
             match ap.stage {
                 AccessPointStage::SendInit => {
                     let data = cmd_init_interface_data();
@@ -1232,6 +1256,7 @@ impl CoreState {
                     match response.status {
                         CMD_RESPONSE_SUCCESS => {
                             self.started = true;
+                            self.mode = Mode::AccessPoint;
                             ap.stage = AccessPointStage::SendConfig;
                         }
                         CMD_RESPONSE_BUSY => {
@@ -1330,7 +1355,11 @@ impl CoreState {
                     };
                     match response.status {
                         CMD_RESPONSE_SUCCESS | 1 => {
-                            self.clear_link();
+                            if disconnect.if_type == IF_AP {
+                                self.reset_interface();
+                            } else {
+                                self.clear_link();
+                            }
                             return Ok(StepAction::Complete);
                         }
                         CMD_RESPONSE_BUSY => {
@@ -1353,16 +1382,105 @@ impl CoreState {
     }
 
     fn clear_link(&mut self) {
+        // Keep started/mode while the firmware interface is still initialized
+        // so later teardown and Disconnect target the right interface.
         self.connected = false;
         self.current_ssid = None;
         self.current_bssid = None;
+        if !self.started {
+            self.mode = Mode::Unknown;
+        }
+    }
+
+    fn reset_interface(&mut self) {
+        self.started = false;
         self.mode = Mode::Unknown;
+        self.clear_link();
+    }
+
+    fn begin_teardown(&mut self) -> Option<DisconnectOp> {
+        if !self.started {
+            return None;
+        }
+        let (if_type, command, reserved, data) = match self.mode {
+            Mode::AccessPoint => (IF_AP, CMD_DEINIT_INTERFACE, 0, Vec::new()),
+            Mode::Station | Mode::Unknown => {
+                let mac = self.current_bssid.unwrap_or([0; 6]);
+                (
+                    IF_STA,
+                    CMD_DISCONNECT,
+                    DISCONNECT_TYPE_DEAUTH,
+                    cmd_disconnect_data(3, mac),
+                )
+            }
+        };
+        self.clear_link();
+        Some(DisconnectOp {
+            if_type,
+            command,
+            data,
+            reserved,
+            stage: DisconnectStage::Send,
+            expected_seq: 0,
+        })
+    }
+
+    fn advance_teardown(
+        &mut self,
+        teardown: &mut DisconnectOp,
+        now_nanos: u64,
+    ) -> Result<Option<StepAction>, EspError> {
+        for _ in 0..4 {
+            match teardown.stage {
+                DisconnectStage::Send => {
+                    match self.try_send_command(
+                        teardown.if_type,
+                        teardown.command,
+                        teardown.reserved,
+                        &teardown.data,
+                    )? {
+                        Some(seq) => {
+                            teardown.expected_seq = seq;
+                            teardown.stage = DisconnectStage::WaitResp;
+                        }
+                        None => return Ok(Some(StepAction::Wait { retry_at: None })),
+                    }
+                }
+                DisconnectStage::WaitResp => {
+                    let Some(response) =
+                        self.take_response(teardown.command, teardown.expected_seq)
+                    else {
+                        return Ok(Some(StepAction::Wait { retry_at: None }));
+                    };
+                    match response.status {
+                        CMD_RESPONSE_SUCCESS | 1 => {
+                            self.reset_interface();
+                            return Ok(None);
+                        }
+                        CMD_RESPONSE_BUSY => {
+                            teardown.stage = DisconnectStage::Send;
+                            return Ok(Some(StepAction::Wait {
+                                retry_at: Some(now_nanos.saturating_add(RETRY_DELAY_NANOS)),
+                            }));
+                        }
+                        status => {
+                            return Err(EspError::Command {
+                                cmd: teardown.command,
+                                status,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Err(EspError::InvalidState)
     }
 
     pub fn clear_op(&mut self) {
         self.op = None;
         self.retry_at = None;
         self.op_error = None;
+        self.clear_link();
     }
 }
 
@@ -1393,10 +1511,10 @@ mod tests {
     use super::*;
     use crate::{
         protocol::{
-            DOORBELL_FROM_CPU_1, ESP_INTERNAL_BOOTUP_EVENT, SHM_CTRL, SHM_HEAD_OFF, SHM_MAGIC,
-            SHM_MAGIC_OFF, SHM_SIZE, SHM_TAIL_OFF, SHM_TO_FW_CTRL, SHM_TO_FW_DATA, SHM_TO_FW_SIZE,
-            SHM_TO_HOST_CTRL, SHM_TO_HOST_DATA, SHM_TO_HOST_SIZE, SHM_VERSION, SHM_VERSION_OFF,
-            frame_checksum,
+            DOORBELL_FROM_CPU_1, ESP_INTERNAL_BOOTUP_EVENT, PKT_CMD_REQUEST, PKT_CMD_RESPONSE,
+            SHM_CTRL, SHM_HEAD_OFF, SHM_MAGIC, SHM_MAGIC_OFF, SHM_SIZE, SHM_TAIL_OFF,
+            SHM_TO_FW_CTRL, SHM_TO_FW_DATA, SHM_TO_FW_SIZE, SHM_TO_HOST_CTRL, SHM_TO_HOST_DATA,
+            SHM_TO_HOST_SIZE, SHM_VERSION, SHM_VERSION_OFF, frame_checksum,
         },
         shm::record_len,
     };
@@ -1509,6 +1627,59 @@ mod tests {
 
         fn set_fw_head(&mut self, value: u32) {
             unsafe { write32_raw(self.base + SHM_TO_FW_CTRL + SHM_HEAD_OFF, value) };
+        }
+
+        fn take_commands(&mut self) -> Vec<Command> {
+            let head = unsafe { read32_raw(self.base + SHM_TO_FW_CTRL + SHM_HEAD_OFF) };
+            let mut tail = unsafe { read32_raw(self.base + SHM_TO_FW_CTRL + SHM_TAIL_OFF) };
+            let mut commands = Vec::new();
+            while tail != head {
+                let mut len_bytes = [0u8; 4];
+                self.ring_read(SHM_TO_FW_DATA, SHM_TO_FW_SIZE, tail, &mut len_bytes);
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                let mut frame = vec![0u8; len];
+                self.ring_read(
+                    SHM_TO_FW_DATA,
+                    SHM_TO_FW_SIZE,
+                    tail.wrapping_add(4),
+                    &mut frame,
+                );
+                tail = tail.wrapping_add(record_len(len) as u32);
+                commands.push(parse_command(frame));
+            }
+            unsafe { write32_raw(self.base + SHM_TO_FW_CTRL + SHM_TAIL_OFF, head) };
+            commands
+        }
+
+        fn respond(&mut self, cmd: u8, status: u8, seq: u16) {
+            let mut payload = Vec::from([cmd, status, 0, 0]);
+            payload.extend_from_slice(&seq.to_le_bytes());
+            payload.extend_from_slice(&[0, 0]);
+            let frame = build_frame(IF_STA, 0, PKT_CMD_RESPONSE, &payload);
+            self.queue_host_frame(&frame);
+            self.state.pump(8);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Command {
+        if_type: u8,
+        cmd: u8,
+        seq: u16,
+        reserved: u8,
+        data: Vec<u8>,
+    }
+
+    fn parse_command(frame: Vec<u8>) -> Command {
+        assert_eq!(frame[2], PKT_CMD_REQUEST);
+        let payload = &frame[crate::protocol::PAYLOAD_HEADER_LEN..];
+        let data_len = usize::from(u16::from_le_bytes([payload[2], payload[3]]));
+        Command {
+            if_type: frame[0] & 0x0f,
+            cmd: payload[0],
+            seq: u16::from_le_bytes([payload[4], payload[5]]),
+            reserved: payload[6],
+            data: payload[8..8 + data_len].to_vec(),
         }
     }
 
@@ -1629,5 +1800,267 @@ mod tests {
     unsafe fn write32_raw(address: usize, value: u32) {
         // SAFETY: test harness passes aligned mapped storage addresses.
         unsafe { core::ptr::write_volatile(address as *mut u32, value) };
+    }
+    fn station_link(state: &mut CoreState) {
+        state.started = true;
+        state.mode = Mode::Station;
+        state.connected = true;
+        state.current_ssid = Some(b"old".to_vec());
+        state.current_bssid = Some([1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn switch_access_point_to_station_tears_down_ap_before_init() {
+        let mut h = Harness::new();
+        h.state.started = true;
+        h.state.mode = Mode::AccessPoint;
+        h.state.connected = true;
+        h.state.current_ssid = Some(b"ap".to_vec());
+
+        let action = h
+            .state
+            .start_operation(
+                OpInput::Connect {
+                    ssid: b"esp".to_vec(),
+                    pmk: None,
+                    entropy: None,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_AP);
+        assert_eq!(commands[0].cmd, CMD_DEINIT_INTERFACE);
+        assert!(!h.state.connected);
+        assert_eq!(h.state.current_ssid, None);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(1), Step::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_STA);
+        assert_eq!(commands[0].cmd, CMD_INIT_INTERFACE);
+
+        h.respond(commands[0].cmd, 0x7f, commands[0].seq);
+        assert!(matches!(
+            h.state.step(2),
+            Step::Failed(EspError::Command {
+                cmd: CMD_INIT_INTERFACE,
+                status: 0x7f
+            })
+        ));
+        assert!(!h.state.connected);
+        assert!(!h.state.started);
+        assert_eq!(h.state.mode, Mode::Unknown);
+        assert_eq!(h.state.current_ssid, None);
+        assert_eq!(h.state.current_bssid, None);
+    }
+
+    #[test]
+    fn switch_station_to_access_point_tears_down_old_interface() {
+        let mut h = Harness::new();
+        station_link(&mut h.state);
+
+        let action = h
+            .state
+            .start_operation(
+                OpInput::AccessPoint {
+                    ssid: b"esp".to_vec(),
+                    channel: 6,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_STA);
+        assert_eq!(commands[0].cmd, CMD_DISCONNECT);
+        assert_eq!(commands[0].reserved, DISCONNECT_TYPE_DEAUTH);
+        assert_eq!(commands[0].data, cmd_disconnect_data(3, [1, 2, 3, 4, 5, 6]));
+        assert!(!h.state.connected);
+        assert_eq!(h.state.current_ssid, None);
+        assert_eq!(h.state.current_bssid, None);
+        assert_eq!(h.state.mode, Mode::Station);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(1), Step::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_AP);
+        assert_eq!(commands[0].cmd, CMD_INIT_INTERFACE);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(2), Step::Wait { .. }));
+        assert!(h.state.started);
+        assert_eq!(h.state.mode, Mode::AccessPoint);
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_AP);
+        assert_eq!(commands[0].cmd, CMD_AP_CONFIG);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(3), Step::Wait { retry_at: Some(_) }));
+        assert!(matches!(
+            h.state.step(3 + h.state.ap_ready_delay_nanos),
+            Step::Complete
+        ));
+        assert!(h.state.connected);
+        assert_eq!(h.state.mode, Mode::AccessPoint);
+    }
+
+    #[test]
+    fn access_point_config_failure_keeps_interface_for_deinit() {
+        let mut h = Harness::new();
+        let action = h
+            .state
+            .start_operation(
+                OpInput::AccessPoint {
+                    ssid: b"esp".to_vec(),
+                    channel: 6,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_AP);
+        assert_eq!(commands[0].cmd, CMD_INIT_INTERFACE);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(1), Step::Wait { .. }));
+        assert!(h.state.started);
+        assert_eq!(h.state.mode, Mode::AccessPoint);
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].cmd, CMD_AP_CONFIG);
+
+        h.respond(commands[0].cmd, 1, commands[0].seq);
+        assert!(matches!(
+            h.state.step(2),
+            Step::Failed(EspError::Command {
+                cmd: CMD_AP_CONFIG,
+                status: 1
+            })
+        ));
+        assert!(!h.state.connected);
+        assert!(h.state.started);
+        assert_eq!(h.state.mode, Mode::AccessPoint);
+        assert_eq!(h.state.current_ssid, None);
+
+        let action = h.state.start_operation(OpInput::Disconnect, 3).unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].if_type, IF_AP);
+        assert_eq!(commands[0].cmd, CMD_DEINIT_INTERFACE);
+
+        h.respond(commands[0].cmd, CMD_RESPONSE_SUCCESS, commands[0].seq);
+        assert!(matches!(h.state.step(4), Step::Complete));
+        assert!(!h.state.started);
+        assert_eq!(h.state.mode, Mode::Unknown);
+        assert!(!h.state.connected);
+    }
+
+    #[test]
+    fn failed_teardown_and_timeout_clear_link_state() {
+        let mut h = Harness::new();
+        station_link(&mut h.state);
+        let action = h
+            .state
+            .start_operation(
+                OpInput::Connect {
+                    ssid: b"esp".to_vec(),
+                    pmk: None,
+                    entropy: None,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].cmd, CMD_DISCONNECT);
+        assert!(!h.state.connected);
+        assert_eq!(h.state.current_ssid, None);
+
+        let mut h = {
+            // Rebuild a fresh harness to exercise an independent timeout path.
+            let mut timeout = Harness::new();
+            let action = timeout
+                .state
+                .start_operation(
+                    OpInput::AccessPoint {
+                        ssid: b"esp".to_vec(),
+                        channel: 1,
+                    },
+                    0,
+                )
+                .unwrap();
+            assert!(matches!(action, StepAction::Wait { .. }));
+            let mut init = timeout.take_commands();
+            assert_eq!(init.len(), 1);
+            let init = init.remove(0);
+            timeout.respond(init.cmd, CMD_RESPONSE_SUCCESS, init.seq);
+            assert!(matches!(timeout.state.step(1), Step::Wait { .. }));
+            assert!(timeout.state.started);
+            assert_eq!(timeout.state.mode, Mode::AccessPoint);
+            timeout.take_commands();
+            let deadline = timeout.state.control_timeout_nanos + 2;
+            assert!(matches!(
+                timeout.state.step(deadline),
+                Step::Failed(EspError::Timeout)
+            ));
+            assert!(!timeout.state.connected);
+            assert_eq!(timeout.state.current_ssid, None);
+            assert!(timeout.state.started);
+            assert_eq!(timeout.state.mode, Mode::AccessPoint);
+            timeout
+        };
+
+        let action = h.state.start_operation(OpInput::Disconnect, 0).unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].cmd, CMD_DEINIT_INTERFACE);
+        h.state.clear_op();
+        assert!(!h.state.connected);
+        assert_eq!(h.state.current_ssid, None);
+        assert_eq!(h.state.current_bssid, None);
+    }
+
+    #[test]
+    fn failed_teardown_command_clears_link() {
+        let mut h = Harness::new();
+        station_link(&mut h.state);
+        let action = h
+            .state
+            .start_operation(
+                OpInput::AccessPoint {
+                    ssid: b"esp".to_vec(),
+                    channel: 6,
+                },
+                0,
+            )
+            .unwrap();
+        assert!(matches!(action, StepAction::Wait { .. }));
+        let commands = h.take_commands();
+        assert_eq!(commands.len(), 1);
+        h.respond(commands[0].cmd, 0x7f, commands[0].seq);
+        assert!(matches!(
+            h.state.step(1),
+            Step::Failed(EspError::Command {
+                cmd: CMD_DISCONNECT,
+                status: 0x7f
+            })
+        ));
+        assert!(!h.state.connected);
+        assert_eq!(h.state.current_ssid, None);
+        assert_eq!(h.state.current_bssid, None);
+        assert!(h.state.started);
+        assert_eq!(h.state.mode, Mode::Station);
     }
 }
