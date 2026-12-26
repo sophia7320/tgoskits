@@ -237,6 +237,7 @@ fn platform_name_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> Option<&'a str> {
         .or_else(|| root.compatibles().next())
 }
 
+#[cfg(target_arch = "riscv32")]
 pub(crate) fn root_has_compatible(compatible: &str) -> bool {
     let Some(fdt) = fdt_base() else {
         return false;

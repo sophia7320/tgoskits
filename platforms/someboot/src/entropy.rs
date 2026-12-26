@@ -71,6 +71,7 @@ fn board_boot_entropy() -> Option<[u8; 32]> {
 }
 
 /// Expands four board-derived words into one 32-byte boot seed.
+#[cfg(any(target_arch = "riscv32", test))]
 pub(crate) fn mix_boot_seed(words: [u64; 4]) -> [u8; 32] {
     let mut state = 0x6a09_e667_f3bc_c909u64;
     let mut seed = [0u8; 32];
@@ -82,6 +83,7 @@ pub(crate) fn mix_boot_seed(words: [u64; 4]) -> [u8; 32] {
     seed
 }
 
+#[cfg(any(target_arch = "riscv32", test))]
 fn splitmix64(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

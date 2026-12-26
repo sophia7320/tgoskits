@@ -496,10 +496,7 @@ impl IRxQueue for EspRxQueue {
             let frame = state.rx_data.pop_front().expect("front existed");
             buffer.complete_for_cpu(buffer.capacity());
             buffer.write_with_cpu(|target| target[..frame_len].copy_from_slice(&frame));
-            return Some(RxCompletion {
-                buffer,
-                packet_len: frame_len,
-            });
+            return Some(RxCompletion::from_cpu(buffer, frame_len));
         }
     }
 }
