@@ -3,8 +3,8 @@
  * through StarryOS wireless-extensions ioctls on wlan0.
  *
  * Usage:
- *   wifi_setup sta <ssid> [passphrase] [ifname]
- *   wifi_setup ap  <ssid> [channel]    [ifname]
+ *   wifi_setup sta <ssid> [passphrase] [--ifname <ifname>]
+ *   wifi_setup ap  <ssid> [channel]    [--ifname <ifname>]
  *
  * The kernel wext UAPI consumes the WPA2 PMK (32 bytes) through
  * SIOCSIWENCODEEXT, so this tool derives PBKDF2-HMAC-SHA1(SSID, passphrase,
@@ -97,22 +97,6 @@ static void zero_bytes(uint8_t *dst, size_t len) {
     for (size_t i = 0; i < len; i++) {
         dst[i] = 0;
     }
-}
-
-static size_t text_len(const char *s) {
-    size_t len = 0;
-    while (s[len] != 0) {
-        len++;
-    }
-    return len;
-}
-
-static int same_text(const char *a, const char *b) {
-    size_t i = 0;
-    while (a[i] != 0 && a[i] == b[i]) {
-        i++;
-    }
-    return a[i] == b[i];
 }
 
 /* ---------- SHA-1 / HMAC-SHA-1 / PBKDF2-HMAC-SHA-1 ---------- */
@@ -293,6 +277,22 @@ static void pbkdf2_sha1_pmk(const uint8_t *password, size_t password_len,
 
 #ifndef WIFI_SETUP_HOST_TEST
 
+static size_t text_len(const char *s) {
+    size_t len = 0;
+    while (s[len] != 0) {
+        len++;
+    }
+    return len;
+}
+
+static int same_text(const char *a, const char *b) {
+    size_t i = 0;
+    while (a[i] != 0 && a[i] == b[i]) {
+        i++;
+    }
+    return a[i] == b[i];
+}
+
 static void set_ifname(struct iwreq_compat *req, const char *ifname) {
     zero_bytes((uint8_t *)req, sizeof(*req));
     size_t len = text_len(ifname);
@@ -382,8 +382,8 @@ static int parse_channel(const char *text) {
 
 static void usage(void) {
     out("usage:\n"
-        "  wifi_setup sta <ssid> [passphrase] [ifname]\n"
-        "  wifi_setup ap  <ssid> [channel] [ifname]\n");
+        "  wifi_setup sta <ssid> [passphrase] [--ifname <ifname>]\n"
+        "  wifi_setup ap  <ssid> [channel] [--ifname <ifname>]\n");
 }
 
 int wifi_main(int argc, char **argv) {
@@ -392,19 +392,52 @@ int wifi_main(int argc, char **argv) {
         return 2;
     }
     const char *mode = argv[1];
-    const char *ssid = argv[2];
+    int is_sta = same_text(mode, "sta");
+    int is_ap = same_text(mode, "ap");
+    if (!is_sta && !is_ap) {
+        usage();
+        return 2;
+    }
+    const char *ssid = 0;
+    const char *password = 0;
+    const char *channel_text = 0;
     const char *ifname = "wlan0";
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        if (same_text(arg, "--ifname")) {
+            if (i + 1 >= argc) {
+                usage();
+                return 2;
+            }
+            ifname = argv[++i];
+            continue;
+        }
+        if (ssid == 0) {
+            ssid = arg;
+            continue;
+        }
+        if (is_sta && password == 0) {
+            password = arg;
+            continue;
+        }
+        if (is_ap && channel_text == 0) {
+            channel_text = arg;
+            continue;
+        }
+        usage();
+        return 2;
+    }
+    if (ssid == 0) {
+        usage();
+        return 2;
+    }
     int fd = (int)sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         out("socket failed\n");
         return 1;
     }
     int rc = 1;
-    if (same_text(mode, "sta")) {
-        const char *password = argc >= 4 ? argv[3] : 0;
-        if (argc >= 5) {
-            ifname = argv[4];
-        }
+    if (is_sta) {
         size_t ssid_len = text_len(ssid);
         if (ssid_len == 0 || ssid_len > IW_ESSID_MAX_SIZE) {
             out("ssid must be 1..=32 bytes\n");
@@ -432,11 +465,7 @@ int wifi_main(int argc, char **argv) {
         zero_bytes(pmk, sizeof(pmk));
         out("WIFI_STATION_COMMITTED; wait for DHCP or configure a static address\n");
         rc = 0;
-    } else if (same_text(mode, "ap")) {
-        const char *channel_text = argc >= 4 ? argv[3] : 0;
-        if (argc >= 5) {
-            ifname = argv[4];
-        }
+    } else if (is_ap) {
         int channel = parse_channel(channel_text);
         if (channel < 0) {
             out("channel must be in 1..=14\n");
@@ -454,9 +483,6 @@ int wifi_main(int argc, char **argv) {
         out(channel >= 10 ? buf : buf + 1);
         out("\n");
         rc = 0;
-    } else {
-        usage();
-        rc = 2;
     }
 done:
     sys3(SYS_close, fd, 0, 0);

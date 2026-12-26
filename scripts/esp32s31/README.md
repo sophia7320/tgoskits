@@ -152,6 +152,48 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x810000 out/rootfs.ext2
 不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供，输出走 HAL console，
 输入走 UART0 RX IRQ；不注册独立的 ESP32 UART runtime controller。
 
+## BLE peripheral 与 host 测试
+
+`ble_peripheral.c` 是只有 raw syscall 的静态 RV32 程序：打开 `/dev/hci0`，配置
+可连接的 LE 广播并运行 GATT 数据库（设备名 `StarryS31`，自定义服务
+`0xA000/0x0011` 与 HID over GATT 键盘服务 `0x1812`）。连接状态切换时会重置
+ATT MTU、CCCD 订阅、Prepare Write 状态与 ACL 发送 credits。
+
+`build-ble-rootfs.sh` 编译静态 `ble-peripheral`，并在 EXTRA overlay 中把同一 ELF
+安装为 `/init`，使板子直接进入 BLE 外设：
+
+```bash
+./scripts/esp32s31/build-ble-rootfs.sh <userland-dir> <work-dir> [output-rootfs]
+```
+
+`ble_peripheral.c` 的 ATT/GATT、SMP 与 ACL 状态管理可以在主机编译运行：
+
+```bash
+./scripts/esp32s31/run-host-tests.sh
+```
+
+该入口同时编译并执行 `ble_peripheral_host_test.c` 与 `wifi_setup_host_test.c`。
+
+## wifi_setup 与 Wi-Fi rootfs
+
+`build-wifi-rootfs.sh` 在 EXTRA overlay 中安装静态 RV32 工具 `bin/wifi_setup`，
+保留原有 rootfs 的 `/init` 与启动标记：
+
+```bash
+./scripts/esp32s31/build-wifi-rootfs.sh <userland-dir> <work-dir> [output-rootfs]
+```
+
+`wifi_setup` 通过 `wlan0` 的 wireless-extensions ioctl 提交 STA 或 open AP 配置；
+口令派生 PBKDF2-HMAC-SHA1 4096 次并只把 PMK 传给内核：
+
+```bash
+wifi_setup sta <ssid> [passphrase] [--ifname <ifname>]
+wifi_setup ap  <ssid> [channel]    [--ifname <ifname>]
+```
+
+省略口令时配置开放 STA；省略 channel 时 AP 使用信道 6。`--ifname` 指定除
+`wlan0` 之外的接口。
+
 ## board-test.py（板级自动化验证）
 
 `board-test.py` 在连接于 `/dev/ttyUSB0` 的 ESP32-S31 实板上执行端到端验证：
