@@ -12,9 +12,9 @@ use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_driver::esp_hosted::{
     hci::{self, H4_EVENT, HciEvent, OPC_LE_READ_BUFFER_SIZE, OPC_READ_BD_ADDR, OPC_READ_LOCAL_VERSION, OPC_RESET},
     shm::{
-        self, BootInfo, DOORBELL_BASE, DOORBELL_SIZE, DOORBELL_TO_HOST, FrameHeader, IF_HCI,
-        IF_INTERNAL, PACKET_TYPE_EVENT, SHM_BASE, SHM_SIZE, ShmError, ShmTransport, TO_HOST_FRAME_MAX,
-        parse_header,
+        self, BootInfo, DOORBELL_BASE, DOORBELL_SIZE, DOORBELL_TO_HOST, FRAME_HEADER_LEN,
+        FrameHeader, IF_HCI, IF_INTERNAL, PACKET_TYPE_EVENT, SHM_BASE, SHM_SIZE, ShmError,
+        ShmTransport, TO_FW_FRAME_MAX, TO_HOST_FRAME_MAX, parse_header,
     },
 };
 use ax_runtime::hal::irq::{
@@ -70,6 +70,7 @@ impl HciDevice {
             state.ready = true;
             changed
         };
+        self.present.store(true, Ordering::Release);
         if changed {
             // SAFETY: worker runs in task context after publishing `ready`.
             unsafe { self.waiters.wake(IoEvents::OUT) };
@@ -128,11 +129,7 @@ pub(crate) fn device() -> Arc<HciDevice> {
 
 /// Returns true when the running board is an ESP32-S31.
 pub(crate) fn supported() -> bool {
-    rdrive::with_fdt(|fdt| {
-        fdt.node(fdt.root_id())
-            .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
-    })
-    .unwrap_or(false)
+    rdrive::fdt_root_compatible("espressif,esp32s31")
 }
 
 /// Starts the ESP-Hosted HCI worker on the ESP32-S31 board.
@@ -141,7 +138,6 @@ pub(crate) fn start() {
         return;
     }
     let dev = device();
-    dev.present.store(true, Ordering::Release);
     match crate::task::kernel_thread_builder(String::from("esp32s31-hci")).spawn(move || {
         run_worker(dev);
     }) {
@@ -178,6 +174,12 @@ impl DeviceDriver for HciDevice {
             return Err(VfsError::InvalidInput);
         };
         if h4 != 0x01 && h4 != 0x02 {
+            return Err(VfsError::InvalidInput);
+        }
+        // encode_hci_frame prefixes the ESP-Hosted header and stores the H4
+        // payload length as u16; reject packets the worker cannot frame.
+        let payload_len = total - 1;
+        if payload_len > u16::MAX as usize || FRAME_HEADER_LEN + payload_len > TO_FW_FRAME_MAX {
             return Err(VfsError::InvalidInput);
         }
         if self.push_tx(buf[..total].to_vec()) {
@@ -253,38 +255,83 @@ struct CommandReply {
     return_params: Vec<u8>,
 }
 
-fn drain_frames(
+enum PolledFrame<'a> {
+    Frame {
+        header: FrameHeader,
+        payload: &'a [u8],
+    },
+    Malformed(usize),
+    Empty,
+    BadFrame(usize),
+    BufferTooSmall(usize),
+    NotReady,
+}
+
+fn poll_frame<'a>(transport: &mut ShmTransport, rx_buf: &'a mut [u8]) -> PolledFrame<'a> {
+    match transport.recv_frame(rx_buf) {
+        Ok(Some(len)) => {
+            let frame = &rx_buf[..len];
+            let Some(header) = parse_header(frame) else {
+                return PolledFrame::Malformed(len);
+            };
+            let Some(payload) = header.payload(frame) else {
+                return PolledFrame::Malformed(len);
+            };
+            PolledFrame::Frame { header, payload }
+        }
+        Ok(None) => PolledFrame::Empty,
+        Err(ShmError::BadFrame(len)) => PolledFrame::BadFrame(len),
+        Err(ShmError::BufferTooSmall(len)) => PolledFrame::BufferTooSmall(len),
+        Err(ShmError::NotReady { .. }) => PolledFrame::NotReady,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Hci,
+    Internal,
+    Ignored,
+}
+
+fn dispatch_frame(
     transport: &mut ShmTransport,
-    rx_buf: &mut [u8],
-) -> Vec<u8> {
+    header: FrameHeader,
+    payload: &[u8],
+) -> FrameKind {
+    match header.if_type {
+        IF_HCI if !payload.is_empty() => FrameKind::Hci,
+        IF_INTERNAL if header.packet_type == PACKET_TYPE_EVENT => {
+            handle_internal(transport, header, payload);
+            FrameKind::Internal
+        }
+        _ => FrameKind::Ignored,
+    }
+}
+
+fn drain_frames(transport: &mut ShmTransport, rx_buf: &mut [u8]) -> Vec<u8> {
     // Returns one HCI event payload (starting at event code) if found.
     let mut event = Vec::new();
     loop {
-        match transport.recv_frame(rx_buf) {
-            Ok(Some(len)) => {
-                let frame = &rx_buf[..len];
-                let Some(header) = parse_header(frame) else {
-                    warn!("ESP32-S31 HCI: malformed transport frame dropped (len={len})");
-                    continue;
-                };
-                let Some(payload) = header.payload(frame) else {
-                    continue;
-                };
-                handle_internal(transport, header, payload);
-                if header.if_type == shm::IF_HCI && !payload.is_empty() && payload[0] == H4_EVENT {
+        match poll_frame(transport, rx_buf) {
+            PolledFrame::Frame { header, payload } => {
+                if dispatch_frame(transport, header, payload) == FrameKind::Hci
+                    && payload[0] == H4_EVENT
+                {
                     event = payload[1..].to_vec();
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(ShmError::BadFrame(len)) => {
+            PolledFrame::Malformed(len) => {
+                warn!("ESP32-S31 HCI: malformed transport frame dropped (len={len})");
+            }
+            PolledFrame::Empty | PolledFrame::NotReady => break,
+            PolledFrame::BadFrame(len) => {
                 warn!("ESP32-S31 HCI: bad ring record length {len}");
                 break;
             }
-            Err(ShmError::BufferTooSmall(len)) => {
+            PolledFrame::BufferTooSmall(len) => {
                 warn!("ESP32-S31 HCI: RX frame too large ({len})");
             }
-            Err(ShmError::NotReady { .. }) => break,
         }
     }
     event
@@ -453,6 +500,12 @@ fn hci_self_test(transport: &mut ShmTransport, rx_buf: &mut [u8], frame_buf: &mu
 }
 
 fn run_worker(dev: Arc<HciDevice>) {
+    run_worker_inner(&dev);
+    // An early worker exit leaves /dev/hci0 unavailable (ENODEV).
+    dev.present.store(false, Ordering::Release);
+}
+
+fn run_worker_inner(dev: &HciDevice) {
     let Some(shm) = map_window(SHM_BASE, SHM_SIZE, "shared memory") else {
         return;
     };
@@ -507,21 +560,20 @@ fn run_worker(dev: Arc<HciDevice>) {
     let mut replay_requested = false;
     while monotonic_ms().saturating_sub(boot_start) < BOOT_WAIT_MS {
         loop {
-            match transport.recv_frame(&mut rx_buf) {
-                Ok(Some(len)) => {
-                    let frame = &rx_buf[..len];
-                    if let Some(header) = parse_header(frame)
-                        && let Some(payload) = header.payload(frame)
-                        && header.if_type == IF_INTERNAL
-                        && header.packet_type == PACKET_TYPE_EVENT
-                    {
+            match poll_frame(&mut transport, &mut rx_buf) {
+                PolledFrame::Frame { header, payload } => {
+                    if dispatch_frame(&mut transport, header, payload) == FrameKind::Internal {
                         boot_seen = true;
-                        handle_internal(&mut transport, header, payload);
                     }
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    warn!("ESP32-S31 HCI: boot frame error: {error:?}");
+                PolledFrame::Malformed(_) => continue,
+                PolledFrame::Empty | PolledFrame::NotReady => break,
+                PolledFrame::BadFrame(len) => {
+                    warn!("ESP32-S31 HCI: boot ring frame length {len}");
+                    break;
+                }
+                PolledFrame::BufferTooSmall(len) => {
+                    warn!("ESP32-S31 HCI: boot frame exceeds buffer ({len})");
                     break;
                 }
             }
@@ -551,6 +603,7 @@ fn run_worker(dev: Arc<HciDevice>) {
     let mut run_rx: u64 = 0;
     let mut bad_frames: u64 = 0;
     let mut rx_dropped: u64 = 0;
+    let mut tx_errors: u64 = 0;
     let mut ignored_frames: u64 = 0;
 
     loop {
@@ -574,7 +627,9 @@ fn run_worker(dev: Arc<HciDevice>) {
                     break;
                 }
                 Err(error) => {
+                    tx_errors += 1;
                     warn!("ESP32-S31 HCI: TX frame error: {error:?}");
+                    dev.push_tx_front(packet);
                     break;
                 }
             }
@@ -583,20 +638,11 @@ fn run_worker(dev: Arc<HciDevice>) {
         // Drain firmware frames into `/dev/hci0`.
         let mut processed = 0usize;
         while processed < 64 {
-            match transport.recv_frame(&mut rx_buf) {
-                Ok(Some(len)) => {
+            match poll_frame(&mut transport, &mut rx_buf) {
+                PolledFrame::Frame { header, payload } => {
                     processed += 1;
-                    let frame = &rx_buf[..len];
-                    let Some(header) = parse_header(frame) else {
-                        bad_frames += 1;
-                        continue;
-                    };
-                    let Some(payload) = header.payload(frame) else {
-                        bad_frames += 1;
-                        continue;
-                    };
-                    match header.if_type {
-                        IF_HCI if !payload.is_empty() => {
+                    match dispatch_frame(&mut transport, header, payload) {
+                        FrameKind::Hci => {
                             run_rx += 1;
                             if dev.push_rx(payload) {
                                 woke |= IoEvents::IN;
@@ -604,25 +650,21 @@ fn run_worker(dev: Arc<HciDevice>) {
                                 rx_dropped += 1;
                             }
                         }
-                        IF_INTERNAL if header.packet_type == PACKET_TYPE_EVENT => {
-                            handle_internal(&mut transport, header, payload);
-                        }
-                        _ => {
-                            ignored_frames += 1;
-                        }
+                        FrameKind::Internal => {}
+                        FrameKind::Ignored => ignored_frames += 1,
                     }
                 }
-                Ok(None) => break,
-                Err(ShmError::BadFrame(len)) => {
+                PolledFrame::Empty | PolledFrame::NotReady => break,
+                PolledFrame::Malformed(_) => bad_frames += 1,
+                PolledFrame::BadFrame(len) => {
                     bad_frames += 1;
                     warn!("ESP32-S31 HCI: bad ring frame length {len}");
                     break;
                 }
-                Err(ShmError::BufferTooSmall(len)) => {
+                PolledFrame::BufferTooSmall(len) => {
                     rx_dropped += 1;
                     warn!("ESP32-S31 HCI: RX frame exceeds buffer ({len})");
                 }
-                Err(ShmError::NotReady { .. }) => break,
             }
         }
         if !woke.is_empty() {
@@ -632,7 +674,7 @@ fn run_worker(dev: Arc<HciDevice>) {
         let now = monotonic_ms();
         if now.saturating_sub(last_stats) >= STATS_INTERVAL_MS {
             info!(
-                "ESP32-S31 HCI stats: irq={} shm_tx={} shm_rx={} dev_tx={} dev_rx={} bad={} dropped={} ignored={}",
+                "ESP32-S31 HCI stats: irq={} shm_tx={} shm_rx={} dev_tx={} dev_rx={} bad={} dropped={} tx_err={} ignored={}",
                 IRQ_COUNT.load(Ordering::Relaxed),
                 transport.tx_frames,
                 transport.rx_frames,
@@ -640,6 +682,7 @@ fn run_worker(dev: Arc<HciDevice>) {
                 run_rx,
                 bad_frames,
                 rx_dropped,
+                tx_errors,
                 ignored_frames,
             );
             last_stats = now;

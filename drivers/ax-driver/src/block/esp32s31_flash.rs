@@ -23,12 +23,7 @@ fn read32(base: usize, offset: usize) -> u32 {
 /// Returns the mapped flash window when the firmware published a ready
 /// window containing an ext2 superblock.
 pub(super) fn boot_root_image() -> Option<BootRootImage> {
-    let board = rdrive::with_fdt(|fdt| {
-        fdt.node(fdt.root_id())
-            .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
-    })
-    .unwrap_or(false);
-    if !board {
+    if !rdrive::fdt_root_compatible("espressif,esp32s31") {
         return None;
     }
     let shm = crate::mmio::iomap(SHM_ADDR, SHM_SIZE)

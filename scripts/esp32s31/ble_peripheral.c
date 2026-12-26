@@ -208,6 +208,7 @@ static void att_reset(const char *device_name) {
     hid_input_notify_enabled = 0;
     hid_boot_input_notify_enabled = 0;
     prepare_active = 0;
+    prepare_handle = 0;
     prepare_len = 0;
 
     /* Generic Access (0x1800). */
@@ -404,7 +405,7 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
     if (ev) {
         ble_memset(ev, 0, sizeof(*ev));
     }
-    if (req_len == 0) {
+    if (req_len == 0 || req_len > att_mtu) {
         return 0;
     }
     uint8_t opcode = req[0];
@@ -713,6 +714,10 @@ static int att_handle(const uint8_t *req, uint16_t req_len,
         uint16_t offset = (uint16_t)(req[3] | ((uint16_t)req[4] << 8));
         const uint8_t *data = &req[5];
         uint16_t data_len = (uint16_t)(req_len - 5);
+        if ((uint32_t)5 + data_len > ATT_MAX_PDU || (uint32_t)5 + data_len > mtu) {
+            att_error(replies, reply_lens, &out_count, max_replies, 0x16, handle, 0x0d);
+            break;
+        }
         int index = att_find(handle);
         if (index < 0) {
             att_error(replies, reply_lens, &out_count, max_replies, 0x16, handle, 0x01);
@@ -1510,8 +1515,8 @@ static uint8_t g_smp_confirm_remote[16];
 static uint8_t g_smp_stk[16];
 static uint8_t g_smp_tk[16];
 static int g_smp_bond;
-static int g_smp_local_key_dist;
-static int g_smp_remote_key_dist;
+/* Keys the responder distributes to the initiator (Pairing Response). */
+static int g_smp_send_key_dist;
 static int g_smp_enc_pairing;
 static int g_smp_has_ltk;
 static struct smp_bond_keys g_smp_bond_keys;
@@ -1573,8 +1578,7 @@ static void smp_log_event(const char *text, uint32_t value, int digits) {
 static void smp_reset_session(void) {
     g_smp_state = SMP_IDLE;
     g_smp_bond = 0;
-    g_smp_local_key_dist = 0;
-    g_smp_remote_key_dist = 0;
+    g_smp_send_key_dist = 0;
     g_smp_enc_pairing = 0;
     ble_memset(g_smp_preq, 0, sizeof(g_smp_preq));
     ble_memset(g_smp_pres, 0, sizeof(g_smp_pres));
@@ -1634,8 +1638,7 @@ static void smp_handle(int fd, const uint8_t *pdu, uint16_t len) {
         int bond = (req_auth & 0x01) != 0;
         g_smp_bond = bond;
         smp_build_pairing_response(pdu, g_smp_pres);
-        g_smp_local_key_dist = g_smp_pres[5];
-        g_smp_remote_key_dist = g_smp_pres[6];
+        g_smp_send_key_dist = g_smp_pres[6];
 
         ble_memset(g_smp_tk, 0, sizeof(g_smp_tk));
         ble_memset(g_smp_confirm_remote, 0, sizeof(g_smp_confirm_remote));
@@ -1748,12 +1751,12 @@ static void smp_init_bond_keys(void) {
 }
 
 static void smp_distribute_bond_keys(int fd) {
-    if (!g_smp_bond || g_smp_remote_key_dist == 0) {
+    if (!g_smp_bond || g_smp_send_key_dist == 0) {
         return;
     }
     struct smp_key_pdu pdus[4];
     int count = smp_build_bond_key_pdus(&g_smp_bond_keys, g_own_addr,
-                                        (uint8_t)g_smp_remote_key_dist, pdus);
+                                        (uint8_t)g_smp_send_key_dist, pdus);
     for (int i = 0; i < count; i++) {
         smp_send_pdu(fd, pdus[i].data, pdus[i].len);
     }
@@ -1766,7 +1769,7 @@ static void smp_distribute_bond_keys(int fd) {
     for (int i = 0; i < 8; i++) {
         log_hex(g_smp_bond_keys.rand[i], 2);
     }
-    log_str((g_smp_remote_key_dist & 0x02) ? " idkey=1" : " idkey=0");
+    log_str((g_smp_send_key_dist & 0x02) ? " idkey=1" : " idkey=0");
     log_flush();
 }
 
@@ -2095,7 +2098,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                     log_str("BLE_PAIRED bonded=");
                     log_u32((uint32_t)g_smp_bond);
                     log_str(" key_dist=0x");
-                    log_hex((uint32_t)g_smp_remote_key_dist, 2);
+                    log_hex((uint32_t)g_smp_send_key_dist, 2);
                     log_flush();
                     g_smp_state = SMP_IDLE;
                     g_smp_enc_pairing = 0;
@@ -2153,6 +2156,7 @@ static void handle_event(int fd, const uint8_t *pkt, int n) {
                 g_peer_addr_type = p[5];
                 ble_memcpy(g_peer_addr, &p[6], 6);
                 l2cap_len = 0;
+                att_reset("StarryS31");
                 smp_reset_session();
                 hid_test_key_reset_connection();
                 pending_head = 0;

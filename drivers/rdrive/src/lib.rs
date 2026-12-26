@@ -432,6 +432,15 @@ pub fn with_fdt<T>(f: impl FnOnce(&Fdt) -> T) -> Option<T> {
     probe::fdt::try_system().map(|system| f(system.fdt()))
 }
 
+/// Returns true when the boot FDT root node lists `compatible`.
+pub fn fdt_root_compatible(compatible: &str) -> bool {
+    with_fdt(|fdt| {
+        fdt.node(fdt.root_id())
+            .is_some_and(|node| node.compatibles().any(|name| name == compatible))
+    })
+    .unwrap_or(false)
+}
+
 /// Borrow the live device tree for the lifetime of the program.
 ///
 /// The FDT is parsed once at init and never mutated, so this hands out a

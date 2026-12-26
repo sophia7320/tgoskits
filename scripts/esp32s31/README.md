@@ -152,6 +152,17 @@ espflash write-bin -c esp32s31 -p PORT -B 921600 0x810000 out/rootfs.ext2
 不需要重新烧写内核；`/dev/console` 仍由 UART0 `ttyS0` 提供，输出走 HAL console，
 输入走 UART0 RX IRQ；不注册独立的 ESP32 UART runtime controller。
 
+## BLE host tests
+
+`scripts/esp32s31/ble_peripheral_host_test.c` 直接包含 `ble_peripheral.c` 的纯 ATT/GATT/SMP
+逻辑并在主机上运行，包含 PDU 边界、异常输入、重连状态重置和 SMP 测试向量。运行：
+
+```bash
+./scripts/esp32s31/run-ble-host-test.sh
+```
+
+脚本优先以 Clang ASan/UBSan 编译运行；工具链不支持 sanitizer 时回退到普通编译运行。
+
 ## board-test.py（板级自动化验证）
 
 `board-test.py` 在连接于 `/dev/ttyUSB0` 的 ESP32-S31 实板上执行端到端验证：

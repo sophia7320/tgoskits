@@ -71,18 +71,10 @@ pub(crate) fn init() {
     }
 }
 
-fn is_esp32s31() -> bool {
-    rdrive::with_fdt(|fdt| {
-        fdt.node(fdt.root_id())
-            .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
-    })
-    .unwrap_or(false)
-}
-
 /// Configures the S-mode external inputs used by the board: input 16 as the
 /// software self-IPI and input 32 for UART0 receive.
 fn configure_s31_inputs() {
-    if !is_esp32s31() {
+    if !rdrive::fdt_root_compatible("espressif,esp32s31") {
         return;
     }
     let hart = someboot::smp::cpu_idx_to_id(0).unwrap_or(1);

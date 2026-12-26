@@ -309,12 +309,7 @@ impl PlatOp for Plat {
 
 #[cfg(target_arch = "riscv32")]
 fn install_s31_icache_sync() {
-    let board = rdrive::with_fdt(|fdt| {
-        fdt.node(fdt.root_id())
-            .is_some_and(|node| node.compatibles().any(|name| name == "espressif,esp32s31"))
-    })
-    .unwrap_or(false);
-    if board {
+    if rdrive::fdt_root_compatible("espressif,esp32s31") {
         ax_cpu::cache::set_icache_sync_hook(s31_icache_sync);
     }
 }

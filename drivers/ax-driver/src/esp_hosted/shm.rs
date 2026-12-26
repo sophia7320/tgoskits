@@ -27,9 +27,8 @@ pub const DOORBELL_TO_HOST: usize = 0x4;
 pub const SHM_MAGIC: u32 = 0x4d48_5345; // "ESHM"
 pub const SHM_VERSION: u32 = 2;
 
-/// Host request bits in the shared control word.
+/// Host request bit in the shared control word.
 pub const REQ_READY_REPLAY: u32 = 1 << 0;
-pub const REQ_POWEROFF: u32 = 1 << 1;
 
 /// Wire frame header size (the packed `esp_payload_header`).
 pub const FRAME_HEADER_LEN: usize = 12;
@@ -39,22 +38,12 @@ pub const TO_FW_FRAME_MAX: usize = 8 * 1024;
 pub const TO_HOST_FRAME_MAX: usize = 16 * 1024;
 
 /// Interface types used by ESP-Hosted frames.
-pub const IF_STA: u8 = 0;
-pub const IF_AP: u8 = 1;
 pub const IF_HCI: u8 = 2;
 pub const IF_INTERNAL: u8 = 3;
-pub const IF_TEST: u8 = 4;
-pub const IF_RCP: u8 = 5;
-pub const IF_MONITOR: u8 = 6;
 
 /// Frame packet types.
 pub const PACKET_TYPE_DATA: u8 = 0;
-pub const PACKET_TYPE_COMMAND_REQUEST: u8 = 1;
-pub const PACKET_TYPE_COMMAND_RESPONSE: u8 = 2;
 pub const PACKET_TYPE_EVENT: u8 = 3;
-pub const PACKET_TYPE_EAPOL: u8 = 4;
-pub const PACKET_TYPE_RCP_SESSION: u8 = 5;
-pub const PACKET_TYPE_MONITOR: u8 = 6;
 
 /// Firmware capability bits advertised in the boot event.
 pub const CAP_CHECKSUM_ENABLED: u32 = 1 << 7;
@@ -305,12 +294,9 @@ impl ShmTransport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameHeader {
     pub if_type: u8,
-    pub if_num: u8,
-    pub flags: u8,
     pub packet_type: u8,
     pub len: u16,
     pub offset: u16,
-    pub hci_pkt_type: u8,
 }
 
 /// Parses and validates the packed 12-byte frame header.
@@ -331,12 +317,9 @@ pub fn parse_header(frame: &[u8]) -> Option<FrameHeader> {
     }
     Some(FrameHeader {
         if_type: iface & 0x0f,
-        if_num: iface >> 4,
-        flags: frame[1],
         packet_type: frame[2],
         len,
         offset,
-        hci_pkt_type: frame[11],
     })
 }
 

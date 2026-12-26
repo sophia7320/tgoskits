@@ -314,6 +314,111 @@ static void test_exchange_mtu(void) {
     assert(att_mtu == 128);
 }
 
+static void test_att_pdu_bounds(void) {
+    att_reset("StarryS31");
+    uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
+    uint16_t lens[ATT_MAX_REPLIES];
+    struct att_event ev;
+    uint8_t req[256];
+    memset(req, 0, sizeof(req));
+
+    /* The default MTU is 23; a larger PDU is rejected before dispatch. */
+    req[0] = 0x16; /* Prepare Write to 0x0011 at offset 0 */
+    req[1] = 0x11;
+    int n = call_att(req, DEFAULT_MTU + 1, replies, lens, &ev);
+    assert(n == 0);
+
+    uint8_t mtu_req[3] = {0x02, 0x80, 0x00};
+    n = call_att(mtu_req, sizeof(mtu_req), replies, lens, &ev);
+    assert(n == 1 && att_mtu == SERVER_MTU);
+
+    /* A 128-byte Prepare Write fits both the response buffer and the MTU. */
+    for (int i = 5; i < SERVER_MTU; i++) {
+        req[i] = (uint8_t)(i - 4);
+    }
+    n = call_att(req, SERVER_MTU, replies, lens, &ev);
+    assert(n == 1 && lens[0] == SERVER_MTU && replies[0][0] == 0x17);
+    assert(memcmp(&replies[0][5], &req[5], SERVER_MTU - 5) == 0);
+
+    uint8_t execute[2] = {0x18, 0x01};
+    n = call_att(execute, sizeof(execute), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x19);
+
+    uint8_t read_back[3] = {0x0a, 0x11, 0x00};
+    n = call_att(read_back, sizeof(read_back), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x0b);
+    assert(lens[0] == 1 + SERVER_MTU - 5);
+    assert(memcmp(&replies[0][1], &req[5], SERVER_MTU - 5) == 0);
+
+    /* One byte over the negotiated MTU is rejected for both write opcodes. */
+    req[0] = 0x16;
+    n = call_att(req, SERVER_MTU + 1, replies, lens, &ev);
+    assert(n == 0);
+    req[0] = 0x12;
+    n = call_att(req, SERVER_MTU + 1, replies, lens, &ev);
+    assert(n == 0);
+
+    /* A buffer far above ATT_MAX_PDU cannot reach the stack response array. */
+    req[0] = 0x16;
+    n = call_att(req, sizeof(req), replies, lens, &ev);
+    assert(n == 0);
+}
+
+static void test_att_short_and_invalid_requests(void) {
+    att_reset("StarryS31");
+    uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
+    uint16_t lens[ATT_MAX_REPLIES];
+    struct att_event ev;
+
+    uint8_t empty[1] = {0};
+    assert(call_att(empty, 0, replies, lens, &ev) == 0);
+
+    uint8_t short_prepare[4] = {0x16, 0x11, 0x00, 0x00};
+    int n = call_att(short_prepare, sizeof(short_prepare), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x01 && replies[0][1] == 0x16 &&
+           replies[0][4] == 0x01);
+
+    uint8_t short_write[2] = {0x12, 0x11};
+    n = call_att(short_write, sizeof(short_write), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x01 && replies[0][1] == 0x12 &&
+           replies[0][4] == 0x01);
+
+    uint8_t unknown[1] = {0xff};
+    n = call_att(unknown, sizeof(unknown), replies, lens, &ev);
+    assert(n == 1 && replies[0][0] == 0x01 && replies[0][1] == 0xff &&
+           replies[0][4] == 0x06);
+}
+
+static void test_att_reset_clears_connection_state(void) {
+    att_reset("StarryS31");
+    uint8_t replies[ATT_MAX_REPLIES][ATT_MAX_PDU];
+    uint16_t lens[ATT_MAX_REPLIES];
+    struct att_event ev;
+
+    uint8_t enable_cccd[5] = {0x12, 0x12, 0x00, 0x01, 0x00};
+    assert(call_att(enable_cccd, sizeof(enable_cccd), replies, lens, &ev) == 1);
+    uint8_t mtu_req[3] = {0x02, 0x80, 0x00};
+    assert(call_att(mtu_req, sizeof(mtu_req), replies, lens, &ev) == 1);
+    uint8_t prepare[8] = {0x16, 0x11, 0x00, 0x00, 0x00, 'o', 'l', 'd'};
+    assert(call_att(prepare, sizeof(prepare), replies, lens, &ev) == 1);
+    assert(att_mtu == SERVER_MTU && custom_notify_enabled && prepare_active);
+
+    /* A reconnect resets MTU, CCCD/notify flags, values and prepare state. */
+    att_reset("StarryS31");
+    assert(att_mtu == DEFAULT_MTU);
+    assert(!custom_notify_enabled && !hid_input_notify_enabled &&
+           !hid_boot_input_notify_enabled);
+    assert(!prepare_active && prepare_len == 0 && prepare_handle == 0);
+
+    uint8_t read_cccd[3] = {0x0a, 0x12, 0x00};
+    int n = call_att(read_cccd, sizeof(read_cccd), replies, lens, &ev);
+    assert(n == 1 && lens[0] == 3 && replies[0][1] == 0 && replies[0][2] == 0);
+
+    uint8_t read_value[3] = {0x0a, 0x11, 0x00};
+    n = call_att(read_value, sizeof(read_value), replies, lens, &ev);
+    assert(n == 1 && lens[0] == 15 && memcmp(&replies[0][1], "StarryS31 BLE", 14) == 0);
+}
+
 static void test_smp_crypto(void) {
     /* FIPS-197 AES-128 block expressed as Bluetooth LS-byte-first arrays. */
     uint8_t key[16], out[16];
@@ -431,6 +536,9 @@ int main(void) {
     test_hid_writes_and_cccds();
     test_write_read_only_rejected();
     test_exchange_mtu();
+    test_att_pdu_bounds();
+    test_att_short_and_invalid_requests();
+    test_att_reset_clears_connection_state();
     puts("ble_peripheral host tests passed");
     return 0;
 }
