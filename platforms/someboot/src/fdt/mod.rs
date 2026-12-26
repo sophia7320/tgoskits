@@ -237,6 +237,16 @@ fn platform_name_from_fdt<'a>(fdt: fdt_raw::Fdt<'a>) -> Option<&'a str> {
         .or_else(|| root.compatibles().next())
 }
 
+pub(crate) fn root_has_compatible(compatible: &str) -> bool {
+    let Some(fdt) = fdt_base() else {
+        return false;
+    };
+    let Some(root) = fdt.find_by_path("/") else {
+        return false;
+    };
+    root.compatibles().any(|name| name == compatible)
+}
+
 fn is_cpu_node_available(node: &fdt_raw::Node<'_>) -> bool {
     node.name().starts_with("cpu@")
         && matches!(node.find_property_str("device_type"), None | Some("cpu"))

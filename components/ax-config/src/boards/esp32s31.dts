@@ -21,8 +21,6 @@
 
     chosen {
         bootargs = "ro";
-        rng-seed = [5a 17 c3 89 4e b2 6d 01 f4 3c 91 28 e7 5b a0 76
-                    0d c9 42 8f 31 e6 7a b4 59 02 dd 68 a3 1e c7 95];
     };
 
     memory@50000000 {

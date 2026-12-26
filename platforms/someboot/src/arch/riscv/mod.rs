@@ -283,6 +283,38 @@ fn riscv_dma_fence() {
     ax_cpu::barrier::data_fence();
 }
 
+/// Derives a board-specific seed when no firmware entropy source is present.
+///
+/// ESP32-S31 exposes a hardware TRNG, but early boot does not own its
+/// controller yet. Mixing the factory eFuse MAC with the boot timer keeps
+/// devices and boots from sharing one fixed image seed while TRNG ownership
+/// belongs to the kernel.
+///
+/// shortcut: the eFuse MAC and boot timer are weaker than the ESP32-S31 TRNG;
+/// switch this fallback to TRNG output once early boot initializes it. The
+/// MAC registers are read-only and clocked out of reset; no state is written.
+#[cfg(target_arch = "riscv32")]
+pub(crate) fn board_boot_entropy() -> Option<[u8; 32]> {
+    if !crate::fdt::root_has_compatible("espressif,esp32s31") {
+        return None;
+    }
+    const EFUSE_RD_MAC_SYS0: usize = 0x2071_5050;
+    // SAFETY: the ESP32-S31 LP eFuse block is mapped for early booter reads
+    // and both 32-bit words are naturally aligned.
+    let mac_lo = unsafe { core::ptr::read_volatile(EFUSE_RD_MAC_SYS0 as *const u32) };
+    let mac_hi =
+        unsafe { core::ptr::read_volatile((EFUSE_RD_MAC_SYS0 + 4) as *const u32) } & 0xffff;
+    let tick = ax_cpu::timer::read_counter();
+    let fdt = crate::fdt::fdt_addr_phys().unwrap_or(0) as u64;
+    let stack = (&tick as *const u64) as usize as u64;
+    Some(crate::entropy::mix_boot_seed([
+        (u64::from(mac_hi) << 32) | u64::from(mac_lo),
+        tick,
+        fdt,
+        stack,
+    ]))
+}
+
 pub(crate) fn disable_local_irqs() {
     ax_cpu::interrupt::disable_irqs();
 }
